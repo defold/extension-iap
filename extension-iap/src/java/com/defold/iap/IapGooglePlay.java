@@ -7,6 +7,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 
@@ -510,14 +512,21 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
         ProductDetailsResponseListener detailsListener = new ProductDetailsResponseListener() {
             private List<ProductDetails> allProductDetails = new ArrayList<ProductDetails>();
             private List<UnfetchedProduct> allUnfecthedProducts = new ArrayList<UnfetchedProduct>();
+            private Set<String> unresolvedProductIds = new HashSet<String>(productList);
             private int queries = 2;
-            private BillingResult firstError;
+            private BillingResult errorResult;
             private BillingResult firstSuccess;
 
             @Override
             public synchronized void onProductDetailsResponse(BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
-                if (billingResult.getResponseCode() != BillingResponseCode.OK && firstError == null) {
-                    firstError = billingResult;
+                if (billingResult.getResponseCode() != BillingResponseCode.OK) {
+                    // Querying an INAPP product as SUBS, or vice versa, can return ITEM_UNAVAILABLE.
+                    // Prefer other failures over this expected product-type mismatch.
+                    if (errorResult == null ||
+                        (errorResult.getResponseCode() == BillingResponseCode.ITEM_UNAVAILABLE &&
+                         billingResult.getResponseCode() != BillingResponseCode.ITEM_UNAVAILABLE)) {
+                        errorResult = billingResult;
+                    }
                 }
                 List<ProductDetails> productDetails = queryProductDetailsResult.getProductDetailsList();
                 if (productDetails != null && !productDetails.isEmpty()) {
@@ -525,8 +534,11 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                     for (ProductDetails pd : productDetails) {
                         if (pd != null) {
                             IapGooglePlay.this.products.put(pd.getProductId(), pd);
-                            if (billingResult.getResponseCode() == BillingResponseCode.OK && firstSuccess == null) {
-                                firstSuccess = billingResult;
+                            if (billingResult.getResponseCode() == BillingResponseCode.OK) {
+                                unresolvedProductIds.remove(pd.getProductId());
+                                if (firstSuccess == null) {
+                                    firstSuccess = billingResult;
+                                }
                             }
                         }
                     }
@@ -544,12 +556,13 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 queries--;
                 if (queries == 0) {
                     QueryProductDetailsResult allResults = QueryProductDetailsResult.create(allProductDetails, allUnfecthedProducts);
-                    // Finding a product under either type is enough; the other type may be unavailable.
-                    if (firstSuccess != null) {
+                    // All requested products may be found under one product type even if the lookup
+                    // for the other type fails. Ignore that failure only when no IDs remain unresolved.
+                    if (firstSuccess != null && (errorResult == null || unresolvedProductIds.isEmpty())) {
                         listener.onProductDetailsResponse(firstSuccess, allResults);
                     }
-                    else if (firstError != null) {
-                        listener.onProductDetailsResponse(firstError, allResults);
+                    else if (errorResult != null) {
+                        listener.onProductDetailsResponse(errorResult, allResults);
                     }
                     else {
                         listener.onProductDetailsResponse(billingResult, allResults);
