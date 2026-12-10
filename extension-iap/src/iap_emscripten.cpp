@@ -19,6 +19,7 @@ struct IAP
     }
 
     dmScript::LuaCallbackInfo*  m_Listener;
+    dmArray<dmScript::LuaCallbackInfo*> m_CountryRequests;
     int                         m_InitCount;
     bool                        m_autoFinishTransactions;
 } g_IAP;
@@ -153,7 +154,9 @@ static int IAP_SetListener(lua_State* L)
 {
     DM_LUA_STACK_CHECK(L, 0);
     if (g_IAP.m_Listener)
+    {
         dmScript::DestroyCallback(g_IAP.m_Listener);
+    }
     g_IAP.m_Listener = dmScript::CreateCallback(L, 1);
     return 0;
 }
@@ -182,6 +185,31 @@ static int IAP_GetProviderId(lua_State* L)
     return 1;
 }
 
+static int IAP_GetCountry(lua_State* L)
+{
+    dmScript::LuaCallbackInfo* callback = dmScript::CreateCallback(L, 1);
+    if (callback)
+    {
+        if (g_IAP.m_CountryRequests.Full())
+        {
+            g_IAP.m_CountryRequests.OffsetCapacity(4);
+        }
+        g_IAP.m_CountryRequests.Push(callback);
+    }
+    return 0;
+}
+
+static dmExtension::Result UpdateIAP(dmExtension::Params* params)
+{
+    dmArray<dmScript::LuaCallbackInfo*> requests;
+    requests.Swap(g_IAP.m_CountryRequests);
+    for (uint32_t i = 0; i < requests.Size(); ++i)
+    {
+        IAP_FinishCountryRequest(requests[i], 0, "Store country is not supported on Facebook");
+    }
+    return dmExtension::RESULT_OK;
+}
+
 static const luaL_reg IAP_methods[] =
 {
     {"list", IAP_List},
@@ -191,6 +219,7 @@ static const luaL_reg IAP_methods[] =
     {"restore", IAP_Restore},
     {"set_listener", IAP_SetListener},
     {"get_provider_id", IAP_GetProviderId},
+    {"get_country", IAP_GetCountry},
     {"process_pending_transactions", IAP_ProcessPendingTransactions},
     {0, 0}
 };
@@ -214,6 +243,15 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
 
 static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
 {
+    for (uint32_t i = g_IAP.m_CountryRequests.Size(); i > 0; --i)
+    {
+        dmScript::LuaCallbackInfo* callback = g_IAP.m_CountryRequests[i - 1];
+        if (dmScript::GetCallbackLuaContext(callback) == params->m_L)
+        {
+            dmScript::DestroyCallback(callback);
+            g_IAP.m_CountryRequests.EraseSwap(i - 1);
+        }
+    }
     --g_IAP.m_InitCount;
     if (g_IAP.m_Listener && g_IAP.m_InitCount == 0)
     {
@@ -223,6 +261,6 @@ static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
-DM_DECLARE_EXTENSION(IAPExt, "IAP", 0, 0, InitializeIAP, 0, 0, FinalizeIAP)
+DM_DECLARE_EXTENSION(IAPExt, "IAP", 0, 0, InitializeIAP, UpdateIAP, 0, FinalizeIAP)
 
 #endif // DM_PLATFORM_HTML5

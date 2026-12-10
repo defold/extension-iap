@@ -23,6 +23,9 @@ import com.android.billingclient.api.BillingClient;
 import com.android.billingclient.api.BillingClient.BillingResponseCode;
 import com.android.billingclient.api.BillingClient.ProductType;
 import com.android.billingclient.api.BillingResult;
+import com.android.billingclient.api.BillingConfig;
+import com.android.billingclient.api.BillingConfigResponseListener;
+import com.android.billingclient.api.GetBillingConfigParams;
 import com.android.billingclient.api.PendingPurchasesParams;
 import com.android.billingclient.api.Purchase;
 import com.android.billingclient.api.Purchase.PurchaseState;
@@ -90,6 +93,21 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
     public void stop() {
         Log.d(TAG, "stop()");
         billingClient.endConnection();
+    }
+
+    public void getCountry(final ICountryListener listener, final long requestId) {
+        GetBillingConfigParams params = GetBillingConfigParams.newBuilder().build();
+        billingClient.getBillingConfigAsync(params, new BillingConfigResponseListener() {
+            @Override
+            public void onBillingConfigResponse(BillingResult result, BillingConfig config) {
+                String country = null;
+                if (result.getResponseCode() == BillingResponseCode.OK && config != null) {
+                    country = config.getCountryCode();
+                }
+                listener.onCountryResult(billingResultToDefoldResponse(result), country, requestId,
+                    true, result.getResponseCode(), result.getDebugMessage());
+            }
+        });
     }
 
     private String toISO8601(final Date date) {

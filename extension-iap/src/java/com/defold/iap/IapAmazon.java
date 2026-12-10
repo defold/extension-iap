@@ -38,6 +38,17 @@ public class IapAmazon implements PurchasingListener {
     private HashMap<RequestId, IListProductsListener> listProductsListeners;
     private HashMap<RequestId, Long> listProductsCommandPtrs;
     private HashMap<RequestId, IPurchaseListener> purchaseListeners;
+    private final Map<RequestId, CountryRequest> countryRequests = new HashMap<RequestId, CountryRequest>();
+
+    private static final class CountryRequest {
+        final ICountryListener listener;
+        final long requestId;
+
+        CountryRequest(ICountryListener listener, long requestId) {
+            this.listener = listener;
+            this.requestId = requestId;
+        }
+    }
 
     private Activity activity;
     private boolean autoFinishTransactions;
@@ -55,6 +66,20 @@ public class IapAmazon implements PurchasingListener {
     }
 
     public void stop() {
+        synchronized (countryRequests) {
+            countryRequests.clear();
+        }
+    }
+
+    public void getCountry(final ICountryListener listener, final long requestId) {
+        synchronized (countryRequests) {
+            RequestId id = PurchasingService.getUserData();
+            if (id != null) {
+                countryRequests.put(id, new CountryRequest(listener, requestId));
+                return;
+            }
+        }
+        listener.onCountryResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, requestId, false, 0, null);
     }
 
     public void listItems(final String skus, final IListProductsListener listener, final long commandPtr) {
@@ -147,8 +172,9 @@ public class IapAmazon implements PurchasingListener {
         //
         // But enforcing the use of only non-cancelable items is not possible either; so include these flags
         // for completeness.
-        if (receipt.getCancelDate() != null)
+        if (receipt.getCancelDate() != null) {
             transaction.put("cancel_date", toISO8601(receipt.getCancelDate()));
+        }
         transaction.put("canceled", receipt.isCanceled());
         return transaction;
     }
@@ -318,6 +344,19 @@ public class IapAmazon implements PurchasingListener {
     // This callback method is invoked when a UserDataResponse is available for a request initiated by PurchasingService.getUserData().
     @Override
     public void onUserDataResponse(UserDataResponse userDataResponse) {
-        // Intentionally left un-implemented; not used.
+        CountryRequest request;
+        synchronized (countryRequests) {
+            request = countryRequests.remove(userDataResponse.getRequestId());
+        }
+        if (request == null) {
+            return;
+        }
+
+        String country = null;
+        if (userDataResponse.getRequestStatus() == UserDataResponse.RequestStatus.SUCCESSFUL && userDataResponse.getUserData() != null) {
+            country = userDataResponse.getUserData().getMarketplace();
+        }
+        int code = country == null || country.isEmpty() ? IapJNI.BILLING_RESPONSE_RESULT_ERROR : IapJNI.BILLING_RESPONSE_RESULT_OK;
+        request.listener.onCountryResult(code, country, request.requestId, false, 0, null);
     }
 }

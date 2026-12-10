@@ -17,6 +17,12 @@ struct IAP;
     @property IAP* m_IAP;
 @end
 
+struct IAPCountryRequest
+{
+    dmScript::LuaCallbackInfo* m_Callback;
+    NSInvocationOperation*     m_Operation;
+};
+
 struct IAP
 {
     IAP()
@@ -31,6 +37,8 @@ struct IAP
     IAPCommandQueue                 m_CommandQueue;
     IAPCommandQueue                 m_ObservableQueue;
     SKPaymentTransactionObserver*   m_Observer;
+    NSOperationQueue*               m_CountryQueue;
+    dmArray<IAPCountryRequest>      m_CountryRequests;
 };
 
 IAP g_IAP;
@@ -522,6 +530,48 @@ static int IAP_GetProviderId(lua_State* L)
     return 1;
 }
 
+static int IAP_GetCountry(lua_State* L)
+{
+    IAPCountryRequest request = { dmScript::CreateCallback(L, 1), nil };
+    if (!request.m_Callback) {
+        return 0;
+    }
+
+    if (@available(iOS 13.0, *)) {
+        if (!g_IAP.m_CountryQueue) {
+            g_IAP.m_CountryQueue = [[NSOperationQueue alloc] init];
+        }
+        // StoreKit's synchronous storefront lookup can block the game thread.
+        request.m_Operation = [[NSInvocationOperation alloc] initWithTarget:[SKPaymentQueue defaultQueue]
+                                                                   selector:@selector(storefront) object:nil];
+        [g_IAP.m_CountryQueue addOperation:request.m_Operation];
+    }
+    if (g_IAP.m_CountryRequests.Full()) {
+        g_IAP.m_CountryRequests.OffsetCapacity(4);
+    }
+    g_IAP.m_CountryRequests.Push(request);
+    return 0;
+}
+
+static void UpdateCountryRequests()
+{
+    for (uint32_t i = g_IAP.m_CountryRequests.Size(); i > 0; --i) {
+        IAPCountryRequest request = g_IAP.m_CountryRequests[i - 1];
+        if (request.m_Operation && !request.m_Operation.finished) {
+            continue;
+        }
+        g_IAP.m_CountryRequests.EraseSwap(i - 1);
+
+        if (@available(iOS 13.0, *)) {
+            SKStorefront* storefront = request.m_Operation.result;
+            IAP_FinishCountryRequest(request.m_Callback, storefront.countryCode.UTF8String, "App Store storefront is unavailable");
+        } else {
+            IAP_FinishCountryRequest(request.m_Callback, 0, "Store country requires iOS 13 or later");
+        }
+        [request.m_Operation release];
+    }
+}
+
 static const luaL_reg IAP_methods[] =
 {
     {"list", IAP_List},
@@ -531,6 +581,7 @@ static const luaL_reg IAP_methods[] =
     {"restore", IAP_Restore},
     {"set_listener", IAP_SetListener},
     {"get_provider_id", IAP_GetProviderId},
+    {"get_country", IAP_GetCountry},
     {"process_pending_transactions", IAP_ProcessPendingTransactions},
     {0, 0}
 };
@@ -585,6 +636,7 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
 
 static dmExtension::Result UpdateIAP(dmExtension::Params* params)
 {
+    UpdateCountryRequests();
     IAP_Queue_Flush(&g_IAP.m_CommandQueue, IAP_OnCommand, 0);
     if (g_IAP.m_Observer) {
         IAP_Queue_Flush(&g_IAP.m_ObservableQueue, IAP_OnCommand, 0);
@@ -594,6 +646,15 @@ static dmExtension::Result UpdateIAP(dmExtension::Params* params)
 
 static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
 {
+    [g_IAP.m_CountryQueue cancelAllOperations];
+    [g_IAP.m_CountryQueue release];
+    g_IAP.m_CountryQueue = nil;
+    for (uint32_t i = 0; i < g_IAP.m_CountryRequests.Size(); ++i) {
+        dmScript::DestroyCallback(g_IAP.m_CountryRequests[i].m_Callback);
+        [g_IAP.m_CountryRequests[i].m_Operation release];
+    }
+    g_IAP.m_CountryRequests.SetCapacity(0);
+
     if (g_IAP.m_Listener)
     {
         dmScript::DestroyCallback(g_IAP.m_Listener);
