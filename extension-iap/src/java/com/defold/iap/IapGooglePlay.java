@@ -512,10 +512,10 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
             private List<UnfetchedProduct> allUnfecthedProducts = new ArrayList<UnfetchedProduct>();
             private int queries = 2;
             private BillingResult firstError;
+            private BillingResult firstSuccess;
 
             @Override
             public synchronized void onProductDetailsResponse(BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
-                // A successful second query must not hide an earlier failure.
                 if (billingResult.getResponseCode() != BillingResponseCode.OK && firstError == null) {
                     firstError = billingResult;
                 }
@@ -525,6 +525,9 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                     for (ProductDetails pd : productDetails) {
                         if (pd != null) {
                             IapGooglePlay.this.products.put(pd.getProductId(), pd);
+                            if (billingResult.getResponseCode() == BillingResponseCode.OK && firstSuccess == null) {
+                                firstSuccess = billingResult;
+                            }
                         }
                     }
                     // add to list of all product details
@@ -541,7 +544,16 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 queries--;
                 if (queries == 0) {
                     QueryProductDetailsResult allResults = QueryProductDetailsResult.create(allProductDetails, allUnfecthedProducts);
-                    listener.onProductDetailsResponse(firstError != null ? firstError : billingResult, allResults);
+                    // Finding a product under either type is enough; the other type may be unavailable.
+                    if (firstSuccess != null) {
+                        listener.onProductDetailsResponse(firstSuccess, allResults);
+                    }
+                    else if (firstError != null) {
+                        listener.onProductDetailsResponse(firstError, allResults);
+                    }
+                    else {
+                        listener.onProductDetailsResponse(billingResult, allResults);
+                    }
                 }
             }
         };
