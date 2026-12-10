@@ -556,9 +556,13 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 queries--;
                 if (queries == 0) {
                     QueryProductDetailsResult allResults = QueryProductDetailsResult.create(allProductDetails, allUnfecthedProducts);
-                    // All requested products may be found under one product type even if the lookup
-                    // for the other type fails. Ignore that failure only when no IDs remain unresolved.
-                    if (firstSuccess != null && (errorResult == null || unresolvedProductIds.isEmpty())) {
+                    // Each ID is queried as both INAPP and SUBS. An ITEM_UNAVAILABLE result from
+                    // one type must not discard products found under the other, even if some IDs
+                    // have no eligible offer. Ignore other lookup errors only if all requested IDs
+                    // were found; otherwise forward the error so Lua callers can decide whether to retry.
+                    if (firstSuccess != null && (errorResult == null ||
+                        errorResult.getResponseCode() == BillingResponseCode.ITEM_UNAVAILABLE ||
+                        unresolvedProductIds.isEmpty())) {
                         listener.onProductDetailsResponse(firstSuccess, allResults);
                     }
                     else if (errorResult != null) {
