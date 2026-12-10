@@ -32,20 +32,20 @@ public class IapJNI implements IListProductsListener, IPurchaseListener {
     }
 
     @Override
-    public synchronized void onProductsResult(int responseCode, String productList, long requestId) {
+    public synchronized void onProductsResult(int responseCode, String productList, long requestId, boolean hasBillingResult, int billingCode, String billingMessage) {
         if (active) {
-            nativeOnProductsResult(responseCode, productList, requestId);
+            nativeOnProductsResult(responseCode, productList, requestId, hasBillingResult, billingCode, billingMessage);
         }
     }
 
     @Override
-    public synchronized void onPurchaseResult(int responseCode, String purchaseData) {
+    public synchronized void onPurchaseResult(int responseCode, String purchaseData, boolean hasBillingResult, int billingCode, String billingMessage) {
         if (active) {
-            nativeOnPurchaseResult(responseCode, purchaseData);
+            nativeOnPurchaseResult(responseCode, purchaseData, hasBillingResult, billingCode, billingMessage);
         }
     }
 
-    private native void nativeOnProductsResult(int responseCode, String productList, long requestId);
-    private native void nativeOnPurchaseResult(int responseCode, String purchaseData);
+    private native void nativeOnProductsResult(int responseCode, String productList, long requestId, boolean hasBillingResult, int billingCode, String billingMessage);
+    private native void nativeOnPurchaseResult(int responseCode, String purchaseData, boolean hasBillingResult, int billingCode, String billingMessage);
 
 }

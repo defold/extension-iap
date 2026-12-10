@@ -286,17 +286,20 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
     }
 
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, int billingResultCode, String purchaseData) {
+        invokeOnPurchaseResultListener(purchaseListener, billingResultCode, purchaseData, null);
+    }
+    private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, int billingResultCode, String purchaseData, BillingResult billingResult) {
         if (purchaseListener == null) {
             Log.w(TAG, "Received billing result but no listener has been set");
             return;
         }
-        purchaseListener.onPurchaseResult(billingResultCode, purchaseData);
+        purchaseListener.onPurchaseResult(billingResultCode, purchaseData, billingResult != null, billingResult != null ? billingResult.getResponseCode() : 0, billingResult != null ? billingResult.getDebugMessage() : null);
     }
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, BillingResult billingResult, Purchase purchase) {
-        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), convertPurchase(purchase));
+        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), convertPurchase(purchase), billingResult);
     }
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, BillingResult billingResult) {
-        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), "");
+        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), "", billingResult);
     }
 
     /**
@@ -485,13 +488,9 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                         }
                         else
                         {
-                            billingResult = BillingResult.newBuilder()
-                                                .setResponseCode(BillingResponseCode.BILLING_UNAVAILABLE)
-                                                .setDebugMessage("Product details list was empty")
-                                                .build();
-
-                            Log.e(TAG, "Unable to get product details before buying: " + billingResult.getDebugMessage());
-                            invokeOnPurchaseResultListener(purchaseListener, billingResult);
+                            // This is a local error, not a response returned by Google Play.
+                            Log.e(TAG, "Unable to get product details before buying: Product details list was empty");
+                            invokeOnPurchaseResultListener(purchaseListener, IapJNI.BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE, "");
                         }
                     }
                     else {
@@ -512,9 +511,14 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
             private List<ProductDetails> allProductDetails = new ArrayList<ProductDetails>();
             private List<UnfetchedProduct> allUnfecthedProducts = new ArrayList<UnfetchedProduct>();
             private int queries = 2;
+            private BillingResult firstError;
 
             @Override
-            public void onProductDetailsResponse(BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
+            public synchronized void onProductDetailsResponse(BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
+                // A successful second query must not hide an earlier failure.
+                if (billingResult.getResponseCode() != BillingResponseCode.OK && firstError == null) {
+                    firstError = billingResult;
+                }
                 List<ProductDetails> productDetails = queryProductDetailsResult.getProductDetailsList();
                 if (productDetails != null && !productDetails.isEmpty()) {
                     // cache products (cache will be used to speed up buying)
@@ -537,7 +541,7 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 queries--;
                 if (queries == 0) {
                     QueryProductDetailsResult allResults = QueryProductDetailsResult.create(allProductDetails, allUnfecthedProducts);
-                    listener.onProductDetailsResponse(billingResult, allResults);
+                    listener.onProductDetailsResponse(firstError != null ? firstError : billingResult, allResults);
                 }
             }
         };
@@ -587,7 +591,7 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 else {
                     Log.e(TAG, "Unable to list products: " + billingResult.getDebugMessage());
                 }
-                productsListener.onProductsResult(billingResultToDefoldResponse(billingResult), a.toString(), commandPtr);
+                productsListener.onProductsResult(billingResultToDefoldResponse(billingResult), a.toString(), commandPtr, true, billingResult.getResponseCode(), billingResult.getDebugMessage());
             }
         });
     }
