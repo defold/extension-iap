@@ -205,7 +205,18 @@
 
       - name: error
         type: table
-        desc: a table containing error information. `nil` if there is no error. - `error` (the error message)
+        desc: |-
+              A table containing error information. `nil` if there is no error.
+
+              - `error` - the error message.
+              - `reason` - one of `iap.REASON_UNSPECIFIED`, `iap.REASON_USER_CANCELED`, or `iap.REASON_ITEM_ALREADY_OWNED`.
+              - `billing_code` - optional raw Google Play `BillingClient.BillingResponseCode` number. Google Play only.
+              - `billing_message` - optional Google Play debug message for diagnostics, which may be empty. Google Play only.
+
+              The billing fields are present when the error includes a Google Play billing result.
+              They are absent for other providers and errors generated without a Google Play billing result.
+              Use `billing_code` for programmatic handling; `billing_message` is intended for logging,
+              not display to players.
 
     examples:
       - desc: |-
@@ -330,6 +341,12 @@
                - `iap.REASON_USER_CANCELED`
 
                - `iap.REASON_ITEM_ALREADY_OWNED`
+
+              On Google Play, errors with a billing result also include `billing_code` (the raw
+              `BillingClient.BillingResponseCode` number) and `billing_message` (the debug message,
+              which may be empty). These fields are absent for other providers and errors generated
+              without a Google Play billing result. Use `billing_code` for programmatic handling;
+              `billing_message` is intended for logging, not display to players.
 
 #*****************************************************************************************************
 

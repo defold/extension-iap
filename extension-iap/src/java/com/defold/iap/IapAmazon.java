@@ -172,7 +172,7 @@ public class IapAmazon implements PurchasingListener {
         }
 
         if (productDataResponse.getRequestStatus() != ProductDataResponse.RequestStatus.SUCCESSFUL) {
-            listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, commadPtr);
+            listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, commadPtr, false, 0, null);
         } else {
             for (final String s : productDataResponse.getUnavailableSkus()) {
                 Log.v(TAG, "Unavailable SKU: " + s);
@@ -196,9 +196,9 @@ public class IapAmazon implements PurchasingListener {
                     }
                     data.put(item);
                 }
-                listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_OK, data.toString(), commadPtr);
+                listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_OK, data.toString(), commadPtr, false, 0, null);
             } catch (JSONException e) {
-                listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, commadPtr);
+                listener.onProductsResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, commadPtr, false, 0, null);
             }
         }
     }
@@ -255,7 +255,7 @@ public class IapAmazon implements PurchasingListener {
                 break;
         }
 
-        listener.onPurchaseResult(code, data);
+        listener.onPurchaseResult(code, data, false, 0, null);
 
         if (fulfilReceiptId != null && autoFinishTransactions) {
             PurchasingService.notifyFulfillment(fulfilReceiptId, FulfillmentResult.FULFILLED);
@@ -293,7 +293,7 @@ public class IapAmazon implements PurchasingListener {
                     try {
                         for (Receipt receipt : purchaseUpdatesResponse.getReceipts()) {
                             JSONObject trans = makeTransactionObject(purchaseUpdatesResponse.getUserData(), receipt, IapJNI.TRANS_STATE_PURCHASED);
-                            listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_OK, trans.toString());
+                            listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_OK, trans.toString(), false, 0, null);
                             if(autoFinishTransactions) {
                                 PurchasingService.notifyFulfillment(receipt.getReceiptId(), FulfillmentResult.FULFILLED);
                             }
@@ -303,14 +303,14 @@ public class IapAmazon implements PurchasingListener {
                         }
                     } catch (JSONException e) {
                         Log.e(TAG, "JSON Exception occured: " + e.toString());
-                        listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_DEVELOPER_ERROR, null);
+                        listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_DEVELOPER_ERROR, null, false, 0, null);
                     }
                 }
                 break;
             case FAILED:
             case NOT_SUPPORTED:
             default:
-                listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null);
+                listener.onPurchaseResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, false, 0, null);
                 break;
         }
     }

@@ -7,6 +7,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 
@@ -286,17 +288,20 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
     }
 
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, int billingResultCode, String purchaseData) {
+        invokeOnPurchaseResultListener(purchaseListener, billingResultCode, purchaseData, null);
+    }
+    private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, int billingResultCode, String purchaseData, BillingResult billingResult) {
         if (purchaseListener == null) {
             Log.w(TAG, "Received billing result but no listener has been set");
             return;
         }
-        purchaseListener.onPurchaseResult(billingResultCode, purchaseData);
+        purchaseListener.onPurchaseResult(billingResultCode, purchaseData, billingResult != null, billingResult != null ? billingResult.getResponseCode() : 0, billingResult != null ? billingResult.getDebugMessage() : null);
     }
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, BillingResult billingResult, Purchase purchase) {
-        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), convertPurchase(purchase));
+        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), convertPurchase(purchase), billingResult);
     }
     private void invokeOnPurchaseResultListener(IPurchaseListener purchaseListener, BillingResult billingResult) {
-        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), "");
+        invokeOnPurchaseResultListener(purchaseListener, billingResultToDefoldResponse(billingResult), "", billingResult);
     }
 
     /**
@@ -485,13 +490,9 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                         }
                         else
                         {
-                            billingResult = BillingResult.newBuilder()
-                                                .setResponseCode(BillingResponseCode.BILLING_UNAVAILABLE)
-                                                .setDebugMessage("Product details list was empty")
-                                                .build();
-
-                            Log.e(TAG, "Unable to get product details before buying: " + billingResult.getDebugMessage());
-                            invokeOnPurchaseResultListener(purchaseListener, billingResult);
+                            // This is a local error, not a response returned by Google Play.
+                            Log.e(TAG, "Unable to get product details before buying: Product details list was empty");
+                            invokeOnPurchaseResultListener(purchaseListener, IapJNI.BILLING_RESPONSE_RESULT_BILLING_UNAVAILABLE, "");
                         }
                     }
                     else {
@@ -503,24 +504,65 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
         }
     }
 
+    // When both lookups fail, report a retryable failure if a retry could recover a product.
+    // ITEM_UNAVAILABLE is the expected miss when querying a product under the other type.
+    private static int productLookupErrorPriority(BillingResult result) {
+        switch (result.getResponseCode()) {
+            case BillingResponseCode.OK:
+                return 0;
+            case BillingResponseCode.ITEM_UNAVAILABLE:
+                return 1;
+            case BillingResponseCode.NETWORK_ERROR:
+            case BillingResponseCode.SERVICE_DISCONNECTED:
+            case BillingResponseCode.SERVICE_UNAVAILABLE:
+            case BillingResponseCode.ERROR:
+                return 3;
+            default:
+                return 2;
+        }
+    }
+
     /**
      * Get details for a list of products. The products can be a mix of
      * in-app products and subscriptions.
      */
     private void queryProductDetailsAsync(final List<String> productList, final ProductDetailsResponseListener listener) {
-        ProductDetailsResponseListener detailsListener = new ProductDetailsResponseListener() {
+        class ProductDetailsQueries {
             private List<ProductDetails> allProductDetails = new ArrayList<ProductDetails>();
-            private List<UnfetchedProduct> allUnfecthedProducts = new ArrayList<UnfetchedProduct>();
-            private int queries = 2;
+            private List<UnfetchedProduct> allUnfetchedProducts = new ArrayList<UnfetchedProduct>();
+            private Set<String> unresolvedProductIds = new HashSet<String>(productList);
+            private BillingResult inappResult;
+            private BillingResult subsResult;
+            private BillingResult firstSuccess;
 
-            @Override
-            public void onProductDetailsResponse(BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
+            ProductDetailsResponseListener listenerFor(final String productType) {
+                return new ProductDetailsResponseListener() {
+                    @Override
+                    public void onProductDetailsResponse(BillingResult result, QueryProductDetailsResult details) {
+                        onResponse(productType, result, details);
+                    }
+                };
+            }
+
+            synchronized void onResponse(String productType, BillingResult billingResult, QueryProductDetailsResult queryProductDetailsResult) {
+                if (ProductType.INAPP.equals(productType)) {
+                    inappResult = billingResult;
+                } else {
+                    subsResult = billingResult;
+                }
+                boolean success = billingResult.getResponseCode() == BillingResponseCode.OK;
                 List<ProductDetails> productDetails = queryProductDetailsResult.getProductDetailsList();
                 if (productDetails != null && !productDetails.isEmpty()) {
                     // cache products (cache will be used to speed up buying)
                     for (ProductDetails pd : productDetails) {
                         if (pd != null) {
                             IapGooglePlay.this.products.put(pd.getProductId(), pd);
+                            if (success) {
+                                unresolvedProductIds.remove(pd.getProductId());
+                                if (firstSuccess == null) {
+                                    firstSuccess = billingResult;
+                                }
+                            }
                         }
                     }
                     // add to list of all product details
@@ -529,18 +571,31 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
 
                 List<UnfetchedProduct> unfetchedProducts = queryProductDetailsResult.getUnfetchedProductList();
                 if (unfetchedProducts != null && !unfetchedProducts.isEmpty()) {
-                    // add to list of all unfetched products
-                    allUnfecthedProducts.addAll(unfetchedProducts);
+                    allUnfetchedProducts.addAll(unfetchedProducts);
+                    if (success) {
+                        // NO_ELIGIBLE_OFFER identifies the product. PRODUCT_NOT_FOUND may still match the other type.
+                        for (UnfetchedProduct product : unfetchedProducts) {
+                            if (product != null && product.getStatusCode() == UnfetchedProduct.StatusCode.NO_ELIGIBLE_OFFER) {
+                                unresolvedProductIds.remove(product.getProductId());
+                            }
+                        }
+                    }
                 }
 
-                // we're finished when we have queried for both in-app and subs
-                queries--;
-                if (queries == 0) {
-                    QueryProductDetailsResult allResults = QueryProductDetailsResult.create(allProductDetails, allUnfecthedProducts);
-                    listener.onProductDetailsResponse(billingResult, allResults);
+                if (inappResult == null || subsResult == null) {
+                    return;
                 }
+                // Prefer INAPP on equal priority so the code and message are stable in either callback order.
+                BillingResult result = productLookupErrorPriority(inappResult) >= productLookupErrorPriority(subsResult)
+                    ? inappResult : subsResult;
+                // Keep available products unless the other lookup could still have found a missing ID.
+                if (firstSuccess != null && (result.getResponseCode() == BillingResponseCode.OK ||
+                    result.getResponseCode() == BillingResponseCode.ITEM_UNAVAILABLE || unresolvedProductIds.isEmpty())) {
+                    result = firstSuccess;
+                }
+                listener.onProductDetailsResponse(result, QueryProductDetailsResult.create(allProductDetails, allUnfetchedProducts));
             }
-        };
+        }
 
         // we don't know if a product is a subscription or inapp product type
         // instread we create two product lists from the same set of products and use INAPP for one and SUBS for the other
@@ -554,8 +609,9 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
         // do one query per product type
         final QueryProductDetailsParams inappParams = QueryProductDetailsParams.newBuilder().setProductList(inappProductList).build();
         final QueryProductDetailsParams subsParams = QueryProductDetailsParams.newBuilder().setProductList(subsProductList).build();
-        billingClient.queryProductDetailsAsync(inappParams, detailsListener);
-        billingClient.queryProductDetailsAsync(subsParams, detailsListener);
+        ProductDetailsQueries queries = new ProductDetailsQueries();
+        billingClient.queryProductDetailsAsync(inappParams, queries.listenerFor(ProductType.INAPP));
+        billingClient.queryProductDetailsAsync(subsParams, queries.listenerFor(ProductType.SUBS));
     }
 
     /**
@@ -587,7 +643,7 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
                 else {
                     Log.e(TAG, "Unable to list products: " + billingResult.getDebugMessage());
                 }
-                productsListener.onProductsResult(billingResultToDefoldResponse(billingResult), a.toString(), commandPtr);
+                productsListener.onProductsResult(billingResultToDefoldResponse(billingResult), a.toString(), commandPtr, true, billingResult.getResponseCode(), billingResult.getDebugMessage());
             }
         });
     }

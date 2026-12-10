@@ -252,12 +252,32 @@ static const luaL_reg IAP_methods[] =
 };
 
 
+static void SetBillingResult(JNIEnv* env, IAPCommand* cmd, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
+{
+    cmd->m_HasBillingResult = hasBillingResult == JNI_TRUE;
+    if (!cmd->m_HasBillingResult)
+    {
+        return;
+    }
+
+    cmd->m_BillingCode = billingCode;
+    if (billingMessage)
+    {
+        const char* message = env->GetStringUTFChars(billingMessage, 0);
+        if (message)
+        {
+            cmd->m_BillingMessage = strdup(message);
+            env->ReleaseStringUTFChars(billingMessage, message);
+        }
+    }
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 
-JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnProductsResult(JNIEnv* env, jobject, jint responseCode, jstring productList, jlong requestId)
+JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnProductsResult(JNIEnv* env, jobject, jint responseCode, jstring productList, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
 {
     const char* pl = 0;
     if (productList)
@@ -269,6 +289,7 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnProductsResult(JNIEnv*
     cmd.m_Command = IAP_PRODUCT_RESULT;
     cmd.m_RequestId = (uint64_t)requestId;
     cmd.m_ResponseCode = responseCode;
+    SetBillingResult(env, &cmd, hasBillingResult, billingCode, billingMessage);
     if (pl)
     {
         cmd.m_Data = strdup(pl);
@@ -277,7 +298,7 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnProductsResult(JNIEnv*
     IAP_Queue_Push(&g_IAP.m_CommandQueue, &cmd);
 }
 
-JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv* env, jobject, jint responseCode, jstring purchaseData)
+JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv* env, jobject, jint responseCode, jstring purchaseData, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
 {
     dmLogInfo("Java_com_defold_iap_IapJNI_nativeOnPurchaseResult %d", (int)responseCode);
     const char* pd = 0;
@@ -289,6 +310,7 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv*
     IAPCommand cmd;
     cmd.m_Command = IAP_PURCHASE_RESULT;
     cmd.m_ResponseCode = responseCode;
+    SetBillingResult(env, &cmd, hasBillingResult, billingCode, billingMessage);
     if (pd)
     {
         cmd.m_Data = strdup(pd);
@@ -311,6 +333,18 @@ static ErrorReason BillingResponseToErrorReason(BillingResponse response)
         return REASON_USER_CANCELED;
     default:
         return REASON_UNSPECIFIED;
+    }
+}
+
+static void PushBillingError(lua_State* L, const char* error, int reason, const IAPCommand* cmd)
+{
+    IAP_PushError(L, error, reason);
+    if (cmd->m_HasBillingResult)
+    {
+        lua_pushinteger(L, cmd->m_BillingCode);
+        lua_setfield(L, -2, "billing_code");
+        lua_pushstring(L, cmd->m_BillingMessage ? cmd->m_BillingMessage : "");
+        lua_setfield(L, -2, "billing_message");
     }
 }
 
@@ -350,7 +384,7 @@ static void HandleProductResult(const IAPCommand* cmd)
     } else {
         dmLogError("IAP error %d", cmd->m_ResponseCode);
         lua_pushnil(L);
-        IAP_PushError(L, "failed to fetch product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode));
+        PushBillingError(L, "failed to fetch product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
     }
 
     dmScript::PCall(L, 3, 0);
@@ -387,15 +421,15 @@ static void HandlePurchaseResult(const IAPCommand* cmd)
         } else {
             dmLogError("IAP error, purchase response was null");
             lua_pushnil(L);
-            IAP_PushError(L, "purchase response was null", REASON_UNSPECIFIED);
+            PushBillingError(L, "purchase response was null", REASON_UNSPECIFIED, cmd);
         }
     } else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_USER_CANCELED) {
         lua_pushnil(L);
-        IAP_PushError(L, "user canceled purchase", REASON_USER_CANCELED);
+        PushBillingError(L, "user canceled purchase", REASON_USER_CANCELED, cmd);
     } else {
         dmLogError("IAP error %d", cmd->m_ResponseCode);
         lua_pushnil(L);
-        IAP_PushError(L, "failed to buy product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode));
+        PushBillingError(L, "failed to buy product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
     }
 
     dmScript::PCall(L, 3, 0);
@@ -457,6 +491,12 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
+static void FreeCommandData(IAPCommand* cmd)
+{
+    free(cmd->m_Data);
+    free(cmd->m_BillingMessage);
+}
+
 static void IAP_OnCommand(IAPCommand* cmd, void*)
 {
     switch (cmd->m_Command)
@@ -472,9 +512,7 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
         assert(false);
     }
 
-    if (cmd->m_Data) {
-        free(cmd->m_Data);
-    }
+    FreeCommandData(cmd);
 }
 
 static dmExtension::Result UpdateIAP(dmExtension::Params* params)
@@ -499,7 +537,7 @@ static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
 
     // Producers are stopped. Discard responses without invoking Lua during finalization.
     for (uint32_t i = 0; i < g_IAP.m_CommandQueue.m_Commands.Size(); ++i)
-        free(g_IAP.m_CommandQueue.m_Commands[i].m_Data);
+        FreeCommandData(&g_IAP.m_CommandQueue.m_Commands[i]);
     g_IAP.m_CommandQueue.m_Commands.SetCapacity(0);
     IAP_Queue_Destroy(&g_IAP.m_CommandQueue);
 

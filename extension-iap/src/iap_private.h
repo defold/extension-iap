@@ -28,6 +28,11 @@ struct DM_ALIGNED(16) IAPCommand
     int32_t  	m_Command;
     int32_t  	m_ResponseCode;
     void*    	m_Data;
+
+    // Optional raw Google Play diagnostics, separate from the mapped response code.
+    bool        m_HasBillingResult;
+    int32_t     m_BillingCode;
+    char*       m_BillingMessage;
 };
 
 struct IAPCommandQueue
