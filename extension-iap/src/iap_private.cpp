@@ -97,6 +97,28 @@ void IAP_PushConstants(lua_State* L)
     #undef SETCONSTANT
 }
 
+void IAP_FinishCountryRequest(dmScript::LuaCallbackInfo* callback, const char* country, const char* unavailable_error)
+{
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+    DM_LUA_STACK_CHECK(L, 0);
+    if (dmScript::IsCallbackValid(callback) && dmScript::SetupCallback(callback))
+    {
+        if (country && country[0])
+        {
+            lua_pushstring(L, country);
+            lua_pushnil(L);
+        }
+        else
+        {
+            lua_pushnil(L);
+            IAP_PushError(L, unavailable_error, REASON_UNSPECIFIED);
+        }
+        dmScript::PCall(L, 3, 0);
+        dmScript::TeardownCallback(callback);
+    }
+    dmScript::DestroyCallback(callback);
+}
+
 
 void IAP_Queue_Create(IAPCommandQueue* queue)
 {

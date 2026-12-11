@@ -9,6 +9,7 @@ enum EIAPCommand
 {
     IAP_PRODUCT_RESULT,
     IAP_PURCHASE_RESULT,
+    IAP_COUNTRY_RESULT,
 };
 
 struct DM_ALIGNED(16) IAPCommand
@@ -21,7 +22,7 @@ struct DM_ALIGNED(16) IAPCommand
     // Used for storing eventual callback info (if needed)
     dmScript::LuaCallbackInfo* m_Callback;
 
-    // Android product requests are resolved to Lua callbacks on the engine thread.
+    // Android one-shot requests are resolved to Lua callbacks on the engine thread.
     uint64_t m_RequestId;
 
     // The actual command payload
@@ -44,6 +45,7 @@ struct IAPCommandQueue
 char* IAP_List_CreateBuffer(lua_State* L);
 void IAP_PushError(lua_State* L, const char* error, int reason);
 void IAP_PushConstants(lua_State* L);
+void IAP_FinishCountryRequest(dmScript::LuaCallbackInfo* callback, const char* country, const char* unavailable_error);
 
 typedef void (*IAPCommandFn)(IAPCommand* cmd, void* ctx);
 

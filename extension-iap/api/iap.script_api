@@ -79,6 +79,46 @@
 
 #*****************************************************************************************************
 
+  - name: get_country
+    type: function
+    desc: Asynchronously request the current store account's country without listing products. Google Play and Amazon
+          return a two-letter ISO 3166-1 alpha-2 code (for example `US`). On iOS 13 and later, the
+          App Store returns a three-letter ISO 3166-1 alpha-3 storefront code (for example `USA`).
+          Earlier iOS versions and Facebook Canvas (HTML5) return an error through the callback.
+          Request the country each time you need it, as the account's storefront can change.
+          Never store the Google Play result or save the App Store result with customer data.
+          Both stores prohibit using the result to build or enrich customer profiles or to track customers for advertising or marketing.
+          See the [Google Play Billing guide](https://developer.android.com/google/play/billing/integrate#query-billing-configuration)
+          and the [StoreKit reference](https://developer.apple.com/documentation/storekit/skstorefront).
+    parameters:
+    - name: callback
+      type: function
+      desc: Called once with the result of this request.
+      parameters:
+      - name: self
+        type: object
+        desc: The current object.
+      - name: country
+        type: string
+        desc: The store country code, or `nil` on error.
+      - name: error
+        type: table
+        desc: A table with an `error` message and an IAP `reason` code, or `nil` on success.
+              Google Play errors with a billing result also include `billing_code` and `billing_message`.
+    examples:
+      - desc: |-
+            ```lua
+            iap.get_country(function(self, country, error)
+                if error then
+                    print(error.error, error.reason)
+                else
+                    print(country)
+                end
+            end)
+            ```
+
+#*****************************************************************************************************
+
   - name: get_provider_id
     type: function
     desc: Get current iap provider
