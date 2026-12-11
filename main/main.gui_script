@@ -55,7 +55,17 @@ end
 
 local function restore()
 	log("iap.restore()")
-	iap.restore()
+	if iap.get_provider_id() == iap.PROVIDER_ID_GOOGLE then
+		iap.restore(function(self, count, err)
+			if err then
+				log("Restore failed: %s", err.error)
+			else
+				log("Restore finished, %d transactions", count)
+			end
+		end)
+	else
+		iap.restore()
+	end
 end
 
 local function list()

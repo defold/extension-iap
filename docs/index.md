@@ -210,7 +210,21 @@ If you want to simulate non-consumable products on Amazon you need to make sure 
 
 Calls to `iap.buy()` and `iap.set_listener()` will return all non-finished purchases on Google Play. (This will not happen on iOS)
 
-The concept of restoring purchases does not exist on Google Play/Amazon. Calls to `iap.restore()` on iOS will return all purchased products (and have product state set to TRANS_STATE_RESTORED). Calls to `iap.restore()` on Google Play will return all non-finished purchases (and have product state set to TRANS_STATE_PURCHASED).
+On iOS, `iap.restore()` delivers restorable purchases with state `TRANS_STATE_RESTORED`. On Google Play, it queries currently owned purchases and delivers each with its purchase state. On Amazon, it requests purchase receipts and delivers them with state `TRANS_STATE_PURCHASED`.
+
+On Google Play, pass an optional callback to find out when a restore finishes. Individual transactions arrive through `iap.set_listener()` before this callback. The return value of `iap.restore()` indicates whether the store supports restoring purchases.
+
+```lua
+iap.restore(function(self, count, err)
+    if err then
+        print(err.error) -- Some transactions may already have reached the listener.
+    elseif count == 0 then
+        print("No purchases to restore")
+    else
+        print("Transactions reported", count)
+    end
+end)
+```
 
 
 ## Troubleshooting

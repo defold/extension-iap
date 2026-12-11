@@ -282,7 +282,25 @@
 
   - name: restore
     type: function
-    desc: Restore previously purchased products.
+    desc: Restore previously purchased products. Individual transactions are delivered to the listener
+          registered with `iap.set_listener()`.
+    parameters:
+      - name: callback
+        type: function
+        optional: true
+        desc: Google Play only [icon:googleplay]. Called once after the transaction events for this
+              restore. A request can report some transactions before encountering an error.
+        parameters:
+          - name: self
+            type: object
+            desc: The current object.
+          - name: count
+            type: number
+            desc: The number of transactions reported by this restore, zero if none were found, or `nil` on error.
+          - name: error
+            type: table
+            desc: A table with an `error` message and an IAP `reason` code, or `nil` on success.
+                  Google Play billing errors also include `billing_code` and `billing_message`.
     returns:
       - name: success
         type: boolean
