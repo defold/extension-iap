@@ -330,30 +330,63 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
      */
     public void processPendingConsumables(final IPurchaseListener purchaseListener) {
         Log.d(TAG, "processPendingConsumables()");
+        queryPurchases(purchaseListener, null, 0);
+    }
 
-
-        PurchasesResponseListener purchasesListener = new PurchasesResponseListener() {
-            private List<Purchase> allPurchases = new ArrayList<Purchase>();
+    private void queryPurchases(final IPurchaseListener purchaseListener, final IRestoreListener restoreListener, final long requestId) {
+        class PurchaseQuery implements PurchasesResponseListener, ConsumeResponseListener {
+            private final List<Purchase> allPurchases = new ArrayList<Purchase>();
             private int queries = 2;
+            private int pendingConsumes;
+            private BillingResult result;
+
+            private void recordResult(BillingResult billingResult) {
+                // Retain the first failure if other queries or consumes succeed.
+                if (result == null || result.getResponseCode() == BillingResponseCode.OK) {
+                    result = billingResult;
+                }
+            }
+
+            private void complete() {
+                if (restoreListener != null) {
+                    restoreListener.onRestoreResult(billingResultToDefoldResponse(result), allPurchases.size(), requestId,
+                        true, result.getResponseCode(), result.getDebugMessage());
+                }
+            }
 
             @Override
             public void onQueryPurchasesResponse(BillingResult billingResult, List<Purchase> purchases) {
-                if (billingResult.getResponseCode() != BillingResponseCode.OK) {
-                    Log.e(TAG, "Unable to query pending purchases: " + billingResult.getDebugMessage());
-                }
-                if (purchases != null) {
-                    allPurchases.addAll(purchases);
-                }
-                // we're finished when we have queried for both in-app and subs
-                queries--;
-                if (queries == 0) {
-                    for (Purchase purchase : allPurchases) {
-                        handlePurchase(purchase, purchaseListener);
+                synchronized (this) {
+                    recordResult(billingResult);
+                    if (billingResult.getResponseCode() != BillingResponseCode.OK) {
+                        Log.e(TAG, "Unable to query pending purchases: " + billingResult.getDebugMessage());
+                    } else if (purchases != null) {
+                        allPurchases.addAll(purchases);
                     }
+                    if (--queries != 0) {
+                        return;
+                    }
+                    pendingConsumes = allPurchases.size();
+                }
+
+                for (Purchase purchase : allPurchases) {
+                    handlePurchase(purchase, purchaseListener, restoreListener == null ? null : this);
+                }
+                if (!autoFinishTransactions || allPurchases.isEmpty()) {
+                    complete();
                 }
             }
-        };
 
+            @Override
+            public synchronized void onConsumeResponse(BillingResult billingResult, String purchaseToken) {
+                recordResult(billingResult);
+                if (--pendingConsumes == 0) {
+                    complete();
+                }
+            }
+        }
+
+        PurchaseQuery purchasesListener = new PurchaseQuery();
         final QueryPurchasesParams inappParams = QueryPurchasesParams.newBuilder().setProductType(ProductType.INAPP).build();
         final QueryPurchasesParams subsParams = QueryPurchasesParams.newBuilder().setProductType(ProductType.SUBS).build();
         billingClient.queryPurchasesAsync(inappParams, purchasesListener);
@@ -421,13 +454,16 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
      * NOTE: Billing 3.0+ requires purchases to be acknowledged within 3 days of
      * purchase unless they are consumed.
      */
-    private void handlePurchase(final Purchase purchase, final IPurchaseListener purchaseListener) {
+    private void handlePurchase(final Purchase purchase, final IPurchaseListener purchaseListener, final ConsumeResponseListener afterConsume) {
         if (this.autoFinishTransactions) {
             consumePurchase(purchase.getPurchaseToken(), new ConsumeResponseListener() {
                 @Override
                 public void onConsumeResponse(BillingResult billingResult, String purchaseToken) {
                     Log.d(TAG, "handlePurchase() response code " + billingResult.getResponseCode() + " purchaseToken: " + purchaseToken);
                     invokeOnPurchaseResultListener(purchaseListener, billingResult, purchase);
+                    if (afterConsume != null) {
+                        afterConsume.onConsumeResponse(billingResult, purchaseToken);
+                    }
                 }
             });
         }
@@ -445,7 +481,7 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
             if (purchases != null && !purchases.isEmpty()) {
                 for (Purchase purchase : purchases) {
                     if (purchase != null) {
-                        handlePurchase(purchase, this.purchaseListener);
+                        handlePurchase(purchase, this.purchaseListener, null);
                     }
                 }
             }
@@ -669,8 +705,8 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
     /**
      * Called from Lua.
      */
-    public void restore(final IPurchaseListener listener) {
+    public void restore(final IRestoreListener listener, final long requestId) {
         Log.d(TAG, "restore()");
-        processPendingConsumables(listener);
+        queryPurchases(listener, requestId == 0 ? null : listener, requestId);
     }
 }

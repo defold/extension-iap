@@ -212,13 +212,26 @@ static int IAP_Acknowledge(lua_State* L)
 
 static int IAP_Restore(lua_State* L)
 {
-    // TODO: Missing callback here for completion/error
-    // See iap_ios.mm
     DM_LUA_STACK_CHECK(L, 1);
+
+    const bool google_play = g_IAP.m_ProviderId == PROVIDER_ID_GOOGLE;
+    uint64_t request_id = 0;
+    if (google_play && !lua_isnoneornil(L, 1))
+    {
+        luaL_checktype(L, 1, LUA_TFUNCTION);
+        request_id = AddPendingRequest(L, 1);
+    }
 
     dmAndroid::ThreadAttacher threadAttacher;
     JNIEnv* env = threadAttacher.GetEnv();
-    env->CallVoidMethod(g_IAP.m_IAP, g_IAP.m_Restore, g_IAP.m_IAPJNI);
+    if (google_play)
+    {
+        env->CallVoidMethod(g_IAP.m_IAP, g_IAP.m_Restore, g_IAP.m_IAPJNI, (jlong)request_id);
+    }
+    else
+    {
+        env->CallVoidMethod(g_IAP.m_IAP, g_IAP.m_Restore, g_IAP.m_IAPJNI);
+    }
 
     lua_pushboolean(L, 1);
     return 1;
@@ -294,12 +307,13 @@ static char* CopyString(JNIEnv* env, jstring string)
     return copy;
 }
 
-static void QueueResult(JNIEnv* env, EIAPCommand command, jint responseCode, jstring data, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
+static void QueueResult(JNIEnv* env, EIAPCommand command, jint responseCode, jstring data, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage, jint transactionCount = 0)
 {
     IAPCommand cmd;
     cmd.m_Command = command;
     cmd.m_RequestId = (uint64_t)requestId;
     cmd.m_ResponseCode = responseCode;
+    cmd.m_TransactionCount = transactionCount;
     cmd.m_Data = CopyString(env, data);
     cmd.m_HasBillingResult = hasBillingResult == JNI_TRUE;
     if (cmd.m_HasBillingResult)
@@ -329,6 +343,11 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv*
 {
     dmLogInfo("Java_com_defold_iap_IapJNI_nativeOnPurchaseResult %d", (int)responseCode);
     QueueResult(env, IAP_PURCHASE_RESULT, responseCode, purchaseData, 0, hasBillingResult, billingCode, billingMessage);
+}
+
+JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnRestoreResult(JNIEnv* env, jobject, jint responseCode, jint transactionCount, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
+{
+    QueueResult(env, IAP_RESTORE_RESULT, responseCode, 0, requestId, hasBillingResult, billingCode, billingMessage, transactionCount);
 }
 
 #ifdef __cplusplus
@@ -390,15 +409,23 @@ static void HandleRequestResult(const IAPCommand* cmd)
     }
 
     const char* data = (const char*)cmd->m_Data;
-    if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK && data && data[0]) {
-        if (cmd->m_Command == IAP_COUNTRY_RESULT) {
+    const bool is_restore = cmd->m_Command == IAP_RESTORE_RESULT;
+    if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK && (is_restore || (data && data[0]))) {
+        if (is_restore) {
+            lua_pushinteger(L, cmd->m_TransactionCount);
+        } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
             lua_pushstring(L, data);
         } else {
             dmScript::JsonToLua(L, data, strlen(data));
         }
         lua_pushnil(L);
     } else {
-        const char* error = cmd->m_Command == IAP_COUNTRY_RESULT ? "failed to get store country" : "failed to fetch product";
+        const char* error = "failed to fetch product";
+        if (is_restore) {
+            error = "failed to restore purchases";
+        } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
+            error = "failed to get store country";
+        }
         dmLogError("IAP: %s (response %d)", error, cmd->m_ResponseCode);
         lua_pushnil(L);
         PushBillingError(L, error, BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
@@ -467,11 +494,13 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
 
     const char* provider = dmConfigFile::GetString(params->m_ConfigFile, "android.iap_provider", "GooglePlay");
     const char* class_name = "com.defold.iap.IapGooglePlay";
+    const char* restore_signature = "(Lcom/defold/iap/IRestoreListener;J)V";
 
     g_IAP.m_ProviderId = PROVIDER_ID_GOOGLE;
     if (!strcmp(provider, "Amazon")) {
         g_IAP.m_ProviderId = PROVIDER_ID_AMAZON;
         class_name = "com.defold.iap.IapAmazon";
+        restore_signature = "(Lcom/defold/iap/IPurchaseListener;)V";
     }
     else if (strcmp(provider, "GooglePlay")) {
         dmLogWarning("Unknown IAP provider name [%s], defaulting to GooglePlay", provider);
@@ -485,7 +514,7 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
     g_IAP.m_List = env->GetMethodID(iap_class, "listItems", "(Ljava/lang/String;Lcom/defold/iap/IListProductsListener;J)V");
     g_IAP.m_GetCountry = env->GetMethodID(iap_class, "getCountry", "(Lcom/defold/iap/ICountryListener;J)V");
     g_IAP.m_Buy = env->GetMethodID(iap_class, "buy", "(Ljava/lang/String;Ljava/lang/String;Lcom/defold/iap/IPurchaseListener;)V");
-    g_IAP.m_Restore = env->GetMethodID(iap_class, "restore", "(Lcom/defold/iap/IPurchaseListener;)V");
+    g_IAP.m_Restore = env->GetMethodID(iap_class, "restore", restore_signature);
     g_IAP.m_Stop = env->GetMethodID(iap_class, "stop", "()V");
     g_IAP.m_ProcessPendingConsumables = env->GetMethodID(iap_class, "processPendingConsumables", "(Lcom/defold/iap/IPurchaseListener;)V");
     g_IAP.m_FinishTransaction = env->GetMethodID(iap_class, "finishTransaction", "(Ljava/lang/String;Lcom/defold/iap/IPurchaseListener;)V");
@@ -521,6 +550,7 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
     {
     case IAP_PRODUCT_RESULT:
     case IAP_COUNTRY_RESULT:
+    case IAP_RESTORE_RESULT:
         HandleRequestResult(cmd);
         break;
     case IAP_PURCHASE_RESULT:
