@@ -86,6 +86,10 @@
           App Store returns a three-letter ISO 3166-1 alpha-3 storefront code (for example `USA`).
           Earlier iOS versions and Facebook Canvas (HTML5) return an error through the callback.
           Request the country each time you need it, as the account's storefront can change.
+          Never store the Google Play result or save the App Store result with customer data.
+          Both stores prohibit using the result to build or enrich customer profiles or to track customers for advertising or marketing.
+          See the [Google Play Billing guide](https://developer.android.com/google/play/billing/integrate#query-billing-configuration)
+          and the [StoreKit reference](https://developer.apple.com/documentation/storekit/skstorefront).
     parameters:
     - name: callback
       type: function

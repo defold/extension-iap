@@ -15,7 +15,9 @@ import org.json.JSONArray;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.RemoteException;
 import android.util.Log;
 
@@ -34,19 +36,28 @@ import com.amazon.device.iap.model.FulfillmentResult;
 public class IapAmazon implements PurchasingListener {
 
     public static final String TAG = "iap";
+    private static final long COUNTRY_REQUEST_TIMEOUT_MS = 10_000;
 
     private HashMap<RequestId, IListProductsListener> listProductsListeners;
     private HashMap<RequestId, Long> listProductsCommandPtrs;
     private HashMap<RequestId, IPurchaseListener> purchaseListeners;
     private final Map<RequestId, CountryRequest> countryRequests = new HashMap<RequestId, CountryRequest>();
+    private final Handler countryTimeouts = new Handler(Looper.getMainLooper());
 
-    private static final class CountryRequest {
+    private final class CountryRequest implements Runnable {
+        final RequestId amazonId;
         final ICountryListener listener;
         final long requestId;
 
-        CountryRequest(ICountryListener listener, long requestId) {
+        CountryRequest(RequestId amazonId, ICountryListener listener, long requestId) {
+            this.amazonId = amazonId;
             this.listener = listener;
             this.requestId = requestId;
+        }
+
+        @Override
+        public void run() {
+            finishCountryRequest(amazonId, null);
         }
     }
 
@@ -67,16 +78,21 @@ public class IapAmazon implements PurchasingListener {
 
     public void stop() {
         synchronized (countryRequests) {
+            countryTimeouts.removeCallbacksAndMessages(null);
             countryRequests.clear();
         }
     }
 
     public void getCountry(final ICountryListener listener, final long requestId) {
         synchronized (countryRequests) {
+            // The SDK can return a request ID even when the App Tester service is missing.
             RequestId id = PurchasingService.getUserData();
             if (id != null) {
-                countryRequests.put(id, new CountryRequest(listener, requestId));
-                return;
+                CountryRequest request = new CountryRequest(id, listener, requestId);
+                if (countryTimeouts.postDelayed(request, COUNTRY_REQUEST_TIMEOUT_MS)) {
+                    countryRequests.put(id, request);
+                    return;
+                }
             }
         }
         listener.onCountryResult(IapJNI.BILLING_RESPONSE_RESULT_ERROR, null, requestId, false, 0, null);
@@ -344,18 +360,23 @@ public class IapAmazon implements PurchasingListener {
     // This callback method is invoked when a UserDataResponse is available for a request initiated by PurchasingService.getUserData().
     @Override
     public void onUserDataResponse(UserDataResponse userDataResponse) {
+        String country = null;
+        if (userDataResponse.getRequestStatus() == UserDataResponse.RequestStatus.SUCCESSFUL && userDataResponse.getUserData() != null) {
+            country = userDataResponse.getUserData().getMarketplace();
+        }
+        finishCountryRequest(userDataResponse.getRequestId(), country);
+    }
+
+    private void finishCountryRequest(RequestId id, String country) {
         CountryRequest request;
         synchronized (countryRequests) {
-            request = countryRequests.remove(userDataResponse.getRequestId());
+            request = countryRequests.remove(id);
         }
         if (request == null) {
             return;
         }
 
-        String country = null;
-        if (userDataResponse.getRequestStatus() == UserDataResponse.RequestStatus.SUCCESSFUL && userDataResponse.getUserData() != null) {
-            country = userDataResponse.getUserData().getMarketplace();
-        }
+        countryTimeouts.removeCallbacks(request);
         int code = country == null || country.isEmpty() ? IapJNI.BILLING_RESPONSE_RESULT_ERROR : IapJNI.BILLING_RESPONSE_RESULT_OK;
         request.listener.onCountryResult(code, country, request.requestId, false, 0, null);
     }

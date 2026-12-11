@@ -382,7 +382,7 @@ static void HandleRequestResult(const IAPCommand* cmd)
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
 
-    if (!dmScript::SetupCallback(callback))
+    if (!dmScript::IsCallbackValid(callback) || !dmScript::SetupCallback(callback))
     {
         dmScript::DestroyCallback(callback);
         assert(top == lua_gettop(L));

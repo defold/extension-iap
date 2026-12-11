@@ -101,7 +101,7 @@ void IAP_FinishCountryRequest(dmScript::LuaCallbackInfo* callback, const char* c
 {
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     DM_LUA_STACK_CHECK(L, 0);
-    if (dmScript::SetupCallback(callback))
+    if (dmScript::IsCallbackValid(callback) && dmScript::SetupCallback(callback))
     {
         if (country && country[0])
         {
