@@ -212,18 +212,26 @@ Calls to `iap.buy()` and `iap.set_listener()` will return all non-finished purch
 
 On iOS, `iap.restore()` delivers restorable purchases with state `TRANS_STATE_RESTORED`. On Google Play, it queries currently owned purchases and delivers each with its purchase state. On Amazon, it requests purchase receipts and delivers them with state `TRANS_STATE_PURCHASED`.
 
-On Google Play, pass an optional callback to find out when a restore finishes. Individual transactions arrive through `iap.set_listener()` before this callback. The return value of `iap.restore()` indicates whether the store supports restoring purchases.
+On Google Play, register a purchase listener with `iap.set_listener()` before restoring. Pass the optional completion callback from a live script instance, for example in `on_message()`. Keep the scripts that own both callbacks alive until the restore finishes. If the extension cannot register the completion callback, `iap.restore()` raises a Lua error before querying the store. Its boolean return value indicates whether the store supports restoring purchases.
+
+On success, `count` is the number of transactions delivered to the purchase listener for this restore, or `0` for an empty restore. If billing fails, a transaction cannot reach a live listener, or the listener raises an error, the completion callback receives `count = nil` and an error table. Some transactions may already have reached the listener. With `iap.auto_finish_transactions` enabled, Google Play can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
 
 ```lua
-iap.restore(function(self, count, err)
+local function restore_complete(self, count, err)
     if err then
-        print(err.error) -- Some transactions may already have reached the listener.
+        print(err.error)
     elseif count == 0 then
         print("No purchases to restore")
     else
-        print("Transactions reported", count)
+        print("Transactions delivered", count)
     end
-end)
+end
+
+function on_message(self, message_id)
+    if message_id == hash("restore_purchases") then
+        iap.restore(restore_complete)
+    end
+end
 ```
 
 

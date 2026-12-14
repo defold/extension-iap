@@ -14,6 +14,7 @@ struct IAPPendingRequest
 {
     uint64_t m_Id;
     dmScript::LuaCallbackInfo* m_Callback;
+    int32_t m_DeliveredTransactions;
 };
 
 struct IAP
@@ -55,7 +56,7 @@ static uint64_t AddPendingRequest(lua_State* L, int callback_index)
     {
         return 0;
     }
-    IAPPendingRequest request = { ++g_IAP.m_NextRequestId, callback };
+    IAPPendingRequest request = { ++g_IAP.m_NextRequestId, callback, 0 };
     if (g_IAP.m_PendingRequests.Full())
     {
         g_IAP.m_PendingRequests.OffsetCapacity(4);
@@ -220,6 +221,10 @@ static int IAP_Restore(lua_State* L)
     {
         luaL_checktype(L, 1, LUA_TFUNCTION);
         request_id = AddPendingRequest(L, 1);
+        if (request_id == 0)
+        {
+            return DM_LUA_ERROR("iap.restore() could not register the callback. Call it from a live script instance.");
+        }
     }
 
     dmAndroid::ThreadAttacher threadAttacher;
@@ -339,10 +344,10 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnCountryResult(JNIEnv* 
     QueueResult(env, IAP_COUNTRY_RESULT, responseCode, country, requestId, hasBillingResult, billingCode, billingMessage);
 }
 
-JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv* env, jobject, jint responseCode, jstring purchaseData, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
+JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnPurchaseResult(JNIEnv* env, jobject, jint responseCode, jstring purchaseData, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
 {
     dmLogInfo("Java_com_defold_iap_IapJNI_nativeOnPurchaseResult %d", (int)responseCode);
-    QueueResult(env, IAP_PURCHASE_RESULT, responseCode, purchaseData, 0, hasBillingResult, billingCode, billingMessage);
+    QueueResult(env, IAP_PURCHASE_RESULT, responseCode, purchaseData, requestId, hasBillingResult, billingCode, billingMessage);
 }
 
 JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnRestoreResult(JNIEnv* env, jobject, jint responseCode, jint transactionCount, jlong requestId, jboolean hasBillingResult, jint billingCode, jstring billingMessage)
@@ -379,25 +384,76 @@ static void PushBillingError(lua_State* L, const char* error, int reason, const 
     }
 }
 
-static void HandleRequestResult(const IAPCommand* cmd)
+static uint32_t FindPendingRequestIndex(uint64_t request_id)
 {
-    dmScript::LuaCallbackInfo* callback = 0;
     for (uint32_t i = 0; i < g_IAP.m_PendingRequests.Size(); ++i)
     {
-        if (g_IAP.m_PendingRequests[i].m_Id == cmd->m_RequestId)
+        if (g_IAP.m_PendingRequests[i].m_Id == request_id)
         {
-            callback = g_IAP.m_PendingRequests[i].m_Callback;
-            g_IAP.m_PendingRequests.EraseSwap(i);
-            break;
+            return i;
         }
     }
+    return g_IAP.m_PendingRequests.Size();
+}
 
-    if (callback == 0)
+static void PushRequestError(lua_State* L, const IAPCommand* cmd)
+{
+    const char* error = "failed to fetch product";
+    if (cmd->m_Command == IAP_RESTORE_RESULT) {
+        error = "failed to restore purchases";
+    } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
+        error = "failed to get store country";
+    }
+
+    dmLogError("IAP: %s (response %d)", error, cmd->m_ResponseCode);
+    lua_pushnil(L);
+    PushBillingError(L, error, BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
+}
+
+static void PushRequestResult(lua_State* L, const IAPCommand* cmd, int32_t delivered_transactions)
+{
+    if (cmd->m_ResponseCode != BILLING_RESPONSE_RESULT_OK) {
+        PushRequestError(L, cmd);
+        return;
+    }
+
+    if (cmd->m_Command == IAP_RESTORE_RESULT) {
+        if (delivered_transactions == cmd->m_TransactionCount) {
+            lua_pushinteger(L, delivered_transactions);
+            lua_pushnil(L);
+        } else {
+            lua_pushnil(L);
+            IAP_PushError(L, "failed to deliver restored purchases to the purchase listener", REASON_UNSPECIFIED);
+        }
+        return;
+    }
+
+    const char* data = (const char*)cmd->m_Data;
+    if (!data || !data[0]) {
+        PushRequestError(L, cmd);
+        return;
+    }
+
+    if (cmd->m_Command == IAP_COUNTRY_RESULT) {
+        lua_pushstring(L, data);
+    } else {
+        dmScript::JsonToLua(L, data, strlen(data));
+    }
+    lua_pushnil(L);
+}
+
+static void HandleRequestResult(const IAPCommand* cmd)
+{
+    const uint32_t index = FindPendingRequestIndex(cmd->m_RequestId);
+    if (index == g_IAP.m_PendingRequests.Size())
     {
         dmLogWarning("Received IAP result for an unknown or completed request");
         return;
     }
 
+    const IAPPendingRequest request = g_IAP.m_PendingRequests[index];
+    g_IAP.m_PendingRequests.EraseSwap(index);
+    dmScript::LuaCallbackInfo* callback = request.m_Callback;
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
 
@@ -408,29 +464,7 @@ static void HandleRequestResult(const IAPCommand* cmd)
         return;
     }
 
-    const char* data = (const char*)cmd->m_Data;
-    const bool is_restore = cmd->m_Command == IAP_RESTORE_RESULT;
-    if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK && (is_restore || (data && data[0]))) {
-        if (is_restore) {
-            lua_pushinteger(L, cmd->m_TransactionCount);
-        } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
-            lua_pushstring(L, data);
-        } else {
-            dmScript::JsonToLua(L, data, strlen(data));
-        }
-        lua_pushnil(L);
-    } else {
-        const char* error = "failed to fetch product";
-        if (is_restore) {
-            error = "failed to restore purchases";
-        } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
-            error = "failed to get store country";
-        }
-        dmLogError("IAP: %s (response %d)", error, cmd->m_ResponseCode);
-        lua_pushnil(L);
-        PushBillingError(L, error, BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
-    }
-
+    PushRequestResult(L, cmd, request.m_DeliveredTransactions);
     dmScript::PCall(L, 3, 0);
 
     dmScript::TeardownCallback(callback);
@@ -451,22 +485,21 @@ static void HandlePurchaseResult(const IAPCommand* cmd)
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
 
-    if (!dmScript::SetupCallback(callback))
+    if (!dmScript::IsCallbackValid(callback) || !dmScript::SetupCallback(callback))
     {
         assert(top == lua_gettop(L));
         return;
     }
 
-    if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK) {
-        if (cmd->m_Data != 0) {
-            const char* json = (const char*)cmd->m_Data;
-            dmScript::JsonToLua(L, json, strlen(json)); // throws lua error if it fails
-            lua_pushnil(L);
-        } else {
-            dmLogError("IAP error, purchase response was null");
-            lua_pushnil(L);
-            PushBillingError(L, "purchase response was null", REASON_UNSPECIFIED, cmd);
-        }
+    const bool has_transaction = cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK && cmd->m_Data != 0;
+    if (has_transaction) {
+        const char* json = (const char*)cmd->m_Data;
+        dmScript::JsonToLua(L, json, strlen(json)); // throws lua error if it fails
+        lua_pushnil(L);
+    } else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK) {
+        dmLogError("IAP error, purchase response was null");
+        lua_pushnil(L);
+        PushBillingError(L, "purchase response was null", REASON_UNSPECIFIED, cmd);
     } else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_USER_CANCELED) {
         lua_pushnil(L);
         PushBillingError(L, "user canceled purchase", REASON_USER_CANCELED, cmd);
@@ -476,9 +509,16 @@ static void HandlePurchaseResult(const IAPCommand* cmd)
         PushBillingError(L, "failed to buy product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
     }
 
-    dmScript::PCall(L, 3, 0);
-
+    const int status = dmScript::PCall(L, 3, 0);
     dmScript::TeardownCallback(callback);
+
+    if (cmd->m_RequestId && has_transaction && status == 0) {
+        // The listener can start another restore, so look up the request after calling Lua.
+        const uint32_t index = FindPendingRequestIndex(cmd->m_RequestId);
+        if (index < g_IAP.m_PendingRequests.Size()) {
+            ++g_IAP.m_PendingRequests[index].m_DeliveredTransactions;
+        }
+    }
 
     assert(top == lua_gettop(L));
 }

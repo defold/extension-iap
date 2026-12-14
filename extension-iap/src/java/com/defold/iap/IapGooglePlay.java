@@ -349,6 +349,7 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
 
             private void complete() {
                 if (restoreListener != null) {
+                    // The engine compares this count with the transactions delivered to Lua for this request.
                     restoreListener.onRestoreResult(billingResultToDefoldResponse(result), allPurchases.size(), requestId,
                         true, result.getResponseCode(), result.getDebugMessage());
                 }
@@ -707,6 +708,12 @@ public class IapGooglePlay implements PurchasesUpdatedListener {
      */
     public void restore(final IRestoreListener listener, final long requestId) {
         Log.d(TAG, "restore()");
-        queryPurchases(listener, requestId == 0 ? null : listener, requestId);
+        if (requestId == 0) {
+            processPendingConsumables(listener);
+            return;
+        }
+        IPurchaseListener purchaseListener = (code, data, hasBillingResult, billingCode, billingMessage) ->
+            listener.onPurchaseResult(code, data, requestId, hasBillingResult, billingCode, billingMessage);
+        queryPurchases(purchaseListener, listener, requestId);
     }
 }

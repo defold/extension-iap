@@ -46,9 +46,14 @@ public class IapJNI implements IListProductsListener, IRestoreListener, ICountry
     }
 
     @Override
-    public synchronized void onPurchaseResult(int responseCode, String purchaseData, boolean hasBillingResult, int billingCode, String billingMessage) {
+    public void onPurchaseResult(int responseCode, String purchaseData, boolean hasBillingResult, int billingCode, String billingMessage) {
+        onPurchaseResult(responseCode, purchaseData, 0, hasBillingResult, billingCode, billingMessage);
+    }
+
+    @Override
+    public synchronized void onPurchaseResult(int responseCode, String purchaseData, long requestId, boolean hasBillingResult, int billingCode, String billingMessage) {
         if (active) {
-            nativeOnPurchaseResult(responseCode, purchaseData, hasBillingResult, billingCode, billingMessage);
+            nativeOnPurchaseResult(responseCode, purchaseData, requestId, hasBillingResult, billingCode, billingMessage);
         }
     }
 
@@ -61,7 +66,7 @@ public class IapJNI implements IListProductsListener, IRestoreListener, ICountry
 
     private native void nativeOnProductsResult(int responseCode, String productList, long requestId, boolean hasBillingResult, int billingCode, String billingMessage);
     private native void nativeOnCountryResult(int responseCode, String country, long requestId, boolean hasBillingResult, int billingCode, String billingMessage);
-    private native void nativeOnPurchaseResult(int responseCode, String purchaseData, boolean hasBillingResult, int billingCode, String billingMessage);
+    private native void nativeOnPurchaseResult(int responseCode, String purchaseData, long requestId, boolean hasBillingResult, int billingCode, String billingMessage);
     private native void nativeOnRestoreResult(int responseCode, int transactionCount, long requestId, boolean hasBillingResult, int billingCode, String billingMessage);
 
 }
