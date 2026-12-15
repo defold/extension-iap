@@ -10,6 +10,7 @@ enum EIAPCommand
     IAP_PRODUCT_RESULT,
     IAP_PURCHASE_RESULT,
     IAP_COUNTRY_RESULT,
+    IAP_RESTORE_RESULT,
 };
 
 struct DM_ALIGNED(16) IAPCommand
@@ -29,6 +30,7 @@ struct DM_ALIGNED(16) IAPCommand
     int32_t  	m_Command;
     int32_t  	m_ResponseCode;
     void*    	m_Data;
+    int32_t     m_TransactionCount;
 
     // Optional raw Google Play diagnostics, separate from the mapped response code.
     bool        m_HasBillingResult;
