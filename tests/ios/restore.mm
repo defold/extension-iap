@@ -11,7 +11,10 @@
 @end
 
 @implementation TestQueue
-- (void)addTransactionObserver:(id<SKPaymentTransactionObserver>)observer { self.observer = observer; }
+- (void)addTransactionObserver:(id<SKPaymentTransactionObserver>)observer {
+    assert(!self.observer);
+    self.observer = observer;
+}
 - (void)removeTransactionObserver:(id<SKPaymentTransactionObserver>)observer {
     assert(self.observer == observer);
     self.observer = nil;
@@ -189,8 +192,26 @@ static void TestRestore()
     Complete();
     Update();
     Lua("expect('ok0')");
+}
 
-    // Finalize with a queued purchase, terminal event and another restore waiting.
+static void EndSession(ExtensionAppExitCode status)
+{
+    FinalizeIAP(&params);
+    dmExtension::AppParams app = {};
+    app.m_ExitStatus = status;
+    AppFinalizeIAP(&app);
+    assert(!g_IAP.m_RestoreRequests.FirstId() && g_IAP.m_ObservableQueue.m_Commands.Empty());
+}
+
+static void TestStoreKitReboot()
+{
+    Instance *ui, *player;
+    PrepareRestore(ui, player);
+    Use("player");
+    Lua("iap.set_listener(listener)");
+    Use("ui");
+
+    // A terminal notification already in the engine queue needs no further waiting.
     Lua(R"(
         local function abandoned() record("stale") end
         weak = setmetatable({abandoned}, {__mode = "v"})
@@ -199,38 +220,106 @@ static void TestRestore()
     )");
     Notify(@[Transaction(@"discard")]);
     Complete();
-    FinalizeIAP(&params);
-    assert(!store.observer && !g_IAP.m_RestoreRequests.FirstId() && g_IAP.m_ObservableQueue.m_Commands.Empty());
+    id<SKPaymentTransactionObserver> old = [store.observer retain];
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    assert(!store.observer);
     Lua("collectgarbage() assert(weak[1] == nil) expect('')");
 
-    // Reboot with a partial delivery and no terminal notification yet.
     InitializeIAP(&params);
     Use("player");
     Lua("iap.set_listener(listener)");
     Use("ui");
-    Lua("iap.restore(done)");
-    Notify(@[Transaction(@"inflight")]);
-    Update();
-    Lua("expect('inflight')");
-    id<SKPaymentTransactionObserver> old = [store.observer retain];
-    FinalizeIAP(&params);
-    InitializeIAP(&params);
-    Lua("iap.restore(done)");
+    Lua(R"(
+        local function abandoned() record("stale") end
+        weak = setmetatable({abandoned}, {__mode = "v"})
+        iap.restore(abandoned)
+    )");
     [old paymentQueue:(SKPaymentQueue*)store updatedTransactions:@[(SKPaymentTransaction*)Transaction(@"late")]];
     [old paymentQueueRestoreCompletedTransactionsFinished:(SKPaymentQueue*)store];
     [old release];
+    Notify(@[Transaction(@"inflight")]);
+    Update();
+    Lua("expect('inflight')");
+
+    // Reboot before StoreKit finishes. Its next completion goes to the currently
+    // registered observer and must not report an empty result for the new request.
+    int starts = store.starts;
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    assert(store.observer);
+    Lua("collectgarbage() assert(weak[1] == nil)");
+    InitializeIAP(&params);
+    Use("player");
+    Lua("iap.set_listener(listener)");
+    Use("ui");
+    Lua("assert(iap.restore(done))");
+    assert(store.starts == starts);
+    const int finishes = store.finishes;
+    TestTransaction* pending = Transaction(@"old");
+    Notify(@[pending, Transaction(@"new", SKPaymentTransactionStatePurchased)]);
+    Update();
+    Lua("expect('new')");
+    assert(store.finishes == finishes);
+    Complete();
     Update();
     Lua("expect('')");
+    assert(store.starts == starts + 1);
+    Notify(@[Transaction(@"vip")]);
+    Complete();
+    Update();
+    Lua("expect('vip,ok1')");
+
+    // The undelivered transaction remains available to an explicit scan.
+    store.transactions = @[pending];
+    Lua("iap.process_pending_transactions()");
+    Update();
+    Lua("expect('old')");
+    store.transactions = nil;
+
+    // A callback-free restore can outlive multiple Lua sessions. Its cancellation
+    // releases the queue exactly once, without canceling the new restore.
+    Lua("iap.restore()");
+    starts = store.starts;
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    InitializeIAP(&params);
+    Lua("iap.restore(done)");
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    InitializeIAP(&params);
+    Lua("iap.restore(done)");
+    assert(store.starts == starts);
+    Fail(SKErrorPaymentCancelled);
+    Update();
+    Lua("expect('')");
+    assert(store.starts == starts + 1);
     Complete();
     Update();
     Lua("expect('ok0')");
+
+    // StoreKit may finish between sessions, when no command queue exists.
+    Lua("iap.restore(done)");
+    starts = store.starts;
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    Notify(@[Transaction(@"late")]);
+    Fail(SKErrorUnknown);
+    InitializeIAP(&params);
+    Lua("iap.restore(done)");
+    assert(store.starts == starts + 1);
+    Complete();
+    Update();
+    Lua("expect('ok0')");
+
+    Lua("iap.restore(done)");
+    EndSession(EXTENSION_APP_EXIT_CODE_EXIT);
+    assert(!store.observer && !g_IAP.m_Observer);
+    InitializeIAP(&params);
 }
 
 int main()
 {
     @autoreleasepool {
         store = [[TestQueue alloc] init];
-        RunTest("[iap]\nauto_finish_transactions=0\n", TestRestore);
+        const char* config = "[iap]\nauto_finish_transactions=0\n";
+        RunTest(config, TestRestore);
+        RunTest(config, TestStoreKitReboot);
         [store release];
         puts("PASS: iOS restore");
     }

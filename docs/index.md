@@ -227,20 +227,23 @@ Call `iap.restore(callback)` from a live script instance, for example in `on_mes
 - On failure, `count` is `nil` and `err` contains an `error` message and a `reason` code. A cancellation has `err.reason == iap.REASON_USER_CANCELED`. Google Play billing errors also include `billing_code` and `billing_message`.
 - If a transaction cannot reach a live listener or the listener raises a Lua error, completion reports a failure even if the store succeeded. Some transactions may already have reached the listener.
 
+On iOS, `sys.reboot()` discards the old Lua callbacks. If StoreKit is still restoring, the extension waits for that request to finish or fail before starting a new one. If StoreKit never responds, new restores stay queued. Treat a timeout as unknown ownership. A full app restart clears the queue so you can retry.
+
 For non-consumable products on Google Play, disable `iap.auto_finish_transactions` and acknowledge the purchase with `iap.acknowledge()`. Automatic fulfillment can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
 
 ### Checking a non-consumable product
 
-The count covers all products. To check for VIP ownership, match `transaction.ident` in your purchase listener and read the resulting ownership state on successful completion. Treat an error as unknown ownership. If your game verifies purchases asynchronously, also wait for that verification. Restore the entitlement without repeating a one-time bonus. Persist the bonus grant when you fulfill a verified new purchase.
+The count covers all products. Match `transaction.ident` in the listener and track what you saw during this check separately from verified ownership. Listener events have no request ID. This example uses one script for both callbacks and runs one check at a time. Avoid starting purchases, other restores or pending transaction scans during the check.
+
+Discard partial results on failure or cancellation. Wait for any asynchronous receipt verification before updating entitlements. An empty restore alone cannot prove that a player never received a bonus. Persist the grant when fulfilling a verified new purchase and restore VIP without granting the bonus again.
 
 ```lua
 local VIP = "com.example.vip"
 
 local function purchase_listener(self, transaction, err)
-    if not err and transaction.ident == VIP and
-       (transaction.state == iap.TRANS_STATE_RESTORED or
-        transaction.state == iap.TRANS_STATE_PURCHASED) then
-        self.owns_vip = true
+    local check = self.vip_check
+    if check and not err and transaction.ident == VIP and transaction.state == check.state then
+        check.seen = true
     end
     -- Continue normal purchase verification and fulfillment here.
 end
@@ -250,24 +253,37 @@ function init(self)
 end
 
 local function restore_complete(self, count, err)
+    local check = self.vip_check
+    self.vip_check = nil
     if err then
         print("Ownership check failed", err.reason, err.error)
-    elseif self.owns_vip then
-        print("VIP already owned")
     elseif count == 0 then
         print("No purchases to restore")
+    elseif check.seen then
+        print("VIP found during this check")
     else
         print("Restored other products", count)
     end
 end
 
 function on_message(self, message_id)
-    if message_id == hash("restore_purchases") then
-        if iap.RESTORE_CALLBACK_SUPPORTED then
-            iap.restore(restore_complete)
-        else
-            iap.restore() -- Listener only. Ownership check remains unresolved.
-        end
+    if message_id ~= hash("restore_purchases") or self.vip_check then
+        return
+    end
+    if not iap.RESTORE_CALLBACK_SUPPORTED then
+        iap.restore() -- Listener only. Ownership check remains unresolved.
+        return
+    end
+
+    local apple = iap.get_provider_id() == iap.PROVIDER_ID_APPLE
+    self.vip_check = {
+        state = apple and iap.TRANS_STATE_RESTORED or iap.TRANS_STATE_PURCHASED,
+        seen = false
+    }
+    local ok, started = pcall(iap.restore, restore_complete)
+    if not ok or not started then
+        self.vip_check = nil
+        print("Could not start ownership check", started)
     end
 end
 ```

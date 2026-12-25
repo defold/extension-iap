@@ -285,7 +285,9 @@
     desc: Restore previously purchased products. Individual transactions are delivered to the listener
           registered with `iap.set_listener()`. Keep the listener's script instance alive until the restore
           finishes. On iOS, overlapping requests run one at a time in call order, including requests without
-          a callback. On Google Play, requests can complete in any order and each has its own count.
+          a callback. After `sys.reboot()`, new iOS restores wait for any previous StoreKit restore to
+          finish or fail. The old Lua callback is discarded.
+          On Google Play, requests can complete in any order and each has its own count.
           Amazon delivers receipts to the listener only. With `iap.auto_finish_transactions` enabled,
           Google Play can consume a purchase even if no live listener receives it.
     parameters:

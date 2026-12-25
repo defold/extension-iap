@@ -14,10 +14,12 @@ struct IAP;
 
 @interface SKPaymentTransactionObserver : NSObject<SKPaymentTransactionObserver>
 {
+    IAP* _iap;
     uint64_t _restoreRequestId;
     int32_t _restoredTransactions;
+    bool _drainingRestore;
 }
-    @property IAP* m_IAP;
+    - (bool)bindSession:(IAP*)iap;
     - (void)startRestore:(uint64_t)requestId;
 @end
 
@@ -358,14 +360,33 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 
 @implementation SKPaymentTransactionObserver
 
+// StoreKit reports completion for the whole queue. Return true while an
+// unfinished restore from before sys.reboot() still owns the queue.
+- (bool)bindSession:(IAP*)iap
+{
+    @synchronized(self) {
+        _iap = iap;
+        if (!iap && _restoreRequestId) {
+            _drainingRestore = true;
+            _restoreRequestId = 0;
+            _restoredTransactions = 0;
+        }
+        return _drainingRestore;
+    }
+}
+
 - (void)processTransactions:(NSArray*)transactions fromStoreKit:(bool)fromStoreKit
 {
     @synchronized(self) {
-        IAP* iap = self.m_IAP;
+        IAP* iap = _iap;
         if (!iap) {
             return;
         }
         for (SKPaymentTransaction* transaction in transactions) {
+            // Leave old restored transactions pending for an explicit scan.
+            if (_drainingRestore && fromStoreKit && transaction.transactionState == SKPaymentTransactionStateRestored) {
+                continue;
+            }
             if ((!iap->m_AutoFinishTransactions) && (transaction.transactionState == SKPaymentTransactionStatePurchased)) {
                 NSData *data = [transaction.transactionIdentifier dataUsingEncoding:NSUTF8StringEncoding];
                 uint64_t trans_id_hash = dmHashBuffer64((const char*) [data bytes], [data length]);
@@ -417,6 +438,7 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 - (void)startRestore:(uint64_t)requestId
 {
     @synchronized(self) {
+        assert(!_drainingRestore && !_restoreRequestId && requestId);
         _restoreRequestId = requestId;
         _restoredTransactions = 0;
     }
@@ -426,8 +448,12 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 - (void)queueRestoreResult:(BillingResponse)result
 {
     @synchronized(self) {
-        IAP* iap = self.m_IAP;
-        if (!iap || !_restoreRequestId) {
+        if (!_drainingRestore && !_restoreRequestId) {
+            return;
+        }
+        _drainingRestore = false;
+        IAP* iap = _iap;
+        if (!iap) {
             return;
         }
         // Use the purchase FIFO even when all notifications arrive within one frame.
@@ -677,10 +703,14 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
     lua_pop(L, 1);
     assert(top == lua_gettop(L));
 
-    SKPaymentTransactionObserver* observer = [[SKPaymentTransactionObserver alloc] init];
-    observer.m_IAP = &g_IAP;
-    [[SKPaymentQueue defaultQueue] addTransactionObserver: observer];
-    g_IAP.m_Observer = observer;
+    const bool add_observer = !g_IAP.m_Observer;
+    if (add_observer) {
+        g_IAP.m_Observer = [[SKPaymentTransactionObserver alloc] init];
+    }
+    g_IAP.m_Restoring = [g_IAP.m_Observer bindSession:&g_IAP];
+    if (add_observer) {
+        [[SKPaymentQueue defaultQueue] addTransactionObserver:g_IAP.m_Observer];
+    }
 
     return dmExtension::RESULT_OK;
 }
@@ -702,8 +732,9 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
         break;
     }
     case IAP_RESTORE_RESULT:
+        // ID zero only unblocks the queue after an abandoned restore.
         // Keep m_Restoring set during Lua dispatch so a retry only starts once.
-        if (g_IAP.m_RestoreRequests.FinishRestore(cmd)) {
+        if (!cmd->m_RequestId || g_IAP.m_RestoreRequests.FinishRestore(cmd)) {
             StartNextRestore();
         }
         break;
@@ -723,16 +754,28 @@ static dmExtension::Result UpdateIAP(dmExtension::Params* params)
     return dmExtension::RESULT_OK;
 }
 
-static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
+static void RemoveTransactionObserver()
 {
-    // Wait for in-flight StoreKit notifications and detach before destroying the queue.
     if (g_IAP.m_Observer) {
-        @synchronized(g_IAP.m_Observer) {
-            g_IAP.m_Observer.m_IAP = 0;
-        }
         [[SKPaymentQueue defaultQueue] removeTransactionObserver:g_IAP.m_Observer];
         [g_IAP.m_Observer release];
         g_IAP.m_Observer = nil;
+    }
+}
+
+static dmExtension::Result AppFinalizeIAP(dmExtension::AppParams* params)
+{
+    if (dmExtension::AppParamsGetAppExitCode(params) != dmExtension::APP_EXIT_CODE_REBOOT) {
+        RemoveTransactionObserver();
+    }
+    return dmExtension::RESULT_OK;
+}
+
+static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
+{
+    // Wait for in-flight StoreKit notifications and detach before destroying the queue.
+    if (g_IAP.m_Observer && ![g_IAP.m_Observer bindSession:0]) {
+        RemoveTransactionObserver();
     }
     for (uint32_t i = 0; i < g_IAP.m_ObservableQueue.m_Commands.Size(); ++i) {
         IAPCommand& cmd = g_IAP.m_ObservableQueue.m_Commands[i];
@@ -772,6 +815,6 @@ static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
 }
 
 
-DM_DECLARE_EXTENSION(IAPExt, "IAP", 0, 0, InitializeIAP, UpdateIAP, 0, FinalizeIAP)
+DM_DECLARE_EXTENSION(IAPExt, "IAP", 0, AppFinalizeIAP, InitializeIAP, UpdateIAP, 0, FinalizeIAP)
 
 #endif // DM_PLATFORM_IOS
