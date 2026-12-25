@@ -17,7 +17,8 @@ struct IAP;
     IAP* _iap;
     uint64_t _restoreRequestId;
     int32_t _restoredTransactions;
-    NSMutableSet* _unfinishedRestoreIds;
+    NSMutableSet* _pendingRestoreIds;
+    NSMutableSet* _restoreIdsAwaitingRemoval;
     bool _drainingRestore;
 }
     - (bool)bindSession:(IAP*)iap;
@@ -367,14 +368,16 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 {
     self = [super init];
     if (self) {
-        _unfinishedRestoreIds = [[NSMutableSet alloc] init];
+        _pendingRestoreIds = [[NSMutableSet alloc] init];
+        _restoreIdsAwaitingRemoval = [[NSMutableSet alloc] init];
     }
     return self;
 }
 
 - (void)dealloc
 {
-    [_unfinishedRestoreIds release];
+    [_pendingRestoreIds release];
+    [_restoreIdsAwaitingRemoval release];
     [super dealloc];
 }
 
@@ -397,13 +400,20 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 
 // Called under the observer lock. A foreground update can replay an unfinished
 // transaction in a new object, including while Lua is waiting for a queued result.
-- (bool)acceptRestoreUpdate:(SKPaymentTransaction*)transaction
+- (bool)acceptRestoreUpdate:(SKPaymentTransaction*)transaction fromStoreKit:(bool)fromStoreKit
 {
     NSString* identifier = transaction.transactionIdentifier;
+    // Explicit scans can recover skipped restores, but finishTransaction is
+    // asynchronous and the queue can still include IDs we already finished.
+    if (identifier.length && [_restoreIdsAwaitingRemoval containsObject:identifier])
+        return false;
+    if (!fromStoreKit)
+        return true;
+
     if (identifier.length) {
-        if (_iap && _iap->m_Restoring && [_unfinishedRestoreIds containsObject:identifier])
+        if (_iap && _iap->m_Restoring && [_pendingRestoreIds containsObject:identifier])
             return false;
-        [_unfinishedRestoreIds addObject:identifier];
+        [_pendingRestoreIds addObject:identifier];
     }
     if (_drainingRestore)
         return false;
@@ -415,13 +425,15 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
     return true;
 }
 
-- (void)processTransactions:(NSArray*)transactions fromStoreKit:(bool)fromStoreKit
+- (void)processTransactions:(NSArray*)updates fromStoreKit:(bool)fromStoreKit
 {
     @synchronized(self) {
+        // Take the scan snapshot under the same lock as removedTransactions.
+        NSArray* transactions = fromStoreKit ? updates : [SKPaymentQueue defaultQueue].transactions;
         IAP* iap = _iap;
         for (SKPaymentTransaction* transaction in transactions) {
-            const bool restored = fromStoreKit && transaction.transactionState == SKPaymentTransactionStateRestored;
-            if (restored && ![self acceptRestoreUpdate:transaction])
+            const bool restored = transaction.transactionState == SKPaymentTransactionStateRestored;
+            if (restored && ![self acceptRestoreUpdate:transaction fromStoreKit:fromStoreKit])
                 continue;
             if (!iap)
                 continue;
@@ -439,7 +451,7 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 
             IAPCommand cmd;
             cmd.m_Command = IAP_PURCHASE_RESULT;
-            cmd.m_RequestId = restored ? _restoreRequestId : 0;
+            cmd.m_RequestId = restored && fromStoreKit ? _restoreRequestId : 0;
             cmd.m_Data = iap_transaction;
             IAP_Queue_Push(&iap->m_ObservableQueue, &cmd);
 
@@ -453,9 +465,15 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
                 case SKPaymentTransactionStateFailed:
                     [[SKPaymentQueue defaultQueue] finishTransaction:transaction];
                     break;
-                case SKPaymentTransactionStateRestored:
+                case SKPaymentTransactionStateRestored: {
+                    NSString* identifier = transaction.transactionIdentifier;
+                    if (identifier.length) {
+                        [_pendingRestoreIds removeObject:identifier];
+                        [_restoreIdsAwaitingRemoval addObject:identifier];
+                    }
                     [[SKPaymentQueue defaultQueue] finishTransaction:transaction];
                     break;
+                }
                 default:
                     break;
             }
@@ -472,8 +490,10 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 {
     @synchronized(self) {
         for (SKPaymentTransaction* transaction in transactions) {
-            if (transaction.transactionState == SKPaymentTransactionStateRestored && transaction.transactionIdentifier)
-                [_unfinishedRestoreIds removeObject:transaction.transactionIdentifier];
+            if (transaction.transactionState == SKPaymentTransactionStateRestored && transaction.transactionIdentifier) {
+                [_pendingRestoreIds removeObject:transaction.transactionIdentifier];
+                [_restoreIdsAwaitingRemoval removeObject:transaction.transactionIdentifier];
+            }
         }
     }
 }
@@ -493,8 +513,11 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
         // Include transactions that predate this observer. Each fresh restore
         // has its own ID even when it restores the same original purchase.
         for (SKPaymentTransaction* transaction in queue.transactions) {
-            if (transaction.transactionState == SKPaymentTransactionStateRestored && transaction.transactionIdentifier)
-                [_unfinishedRestoreIds addObject:transaction.transactionIdentifier];
+            if (transaction.transactionState != SKPaymentTransactionStateRestored)
+                continue;
+            NSString* identifier = transaction.transactionIdentifier;
+            if (identifier.length && ![_restoreIdsAwaitingRemoval containsObject:identifier])
+                [_pendingRestoreIds addObject:identifier];
         }
         _restoredTransactions = 0;
     }
@@ -537,7 +560,7 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
 
 static int IAP_ProcessPendingTransactions(lua_State* L)
 {
-    [g_IAP.m_Observer processTransactions:[SKPaymentQueue defaultQueue].transactions fromStoreKit:false];
+    [g_IAP.m_Observer processTransactions:nil fromStoreKit:false];
     return 0;
 }
 

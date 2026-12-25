@@ -299,6 +299,8 @@
               `iap.RESTORE_CALLBACK_SUPPORTED` for availability. Call `iap.restore(callback)` from
               a script instance that stays alive until completion.
               If registration fails, `iap.restore()` raises a Lua error before querying the store.
+              On iOS you can call `iap.process_pending_transactions()` from this callback to process
+              older transactions. The scan skips restored transactions awaiting removal from StoreKit.
         parameters:
           - name: self
             type: object

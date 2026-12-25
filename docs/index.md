@@ -229,7 +229,9 @@ Call `iap.restore(callback)` from a live script instance, for example in `on_mes
 
 On iOS, `sys.reboot()` discards the old Lua callbacks. If StoreKit is still restoring, the extension waits for that request to finish or fail before starting a new one. If StoreKit never responds, new restores stay queued. Treat a timeout as unknown ownership. A full app restart clears the queue so you can retry.
 
-If StoreKit redelivers an unfinished restored transaction during a new restore, the extension excludes that replay from the listener events and count for the new request. You can process older transactions separately with `iap.process_pending_transactions()` after completion. A fresh restore of the same product still counts.
+If StoreKit redelivers an unfinished restored transaction during a new restore, the extension excludes that replay from the listener events and count for the new request. A fresh restore of the same product still counts.
+
+On iOS, you can call `iap.process_pending_transactions()` from the restore callback to deliver older skipped transactions to the listener. The scan skips restored transactions the extension has already asked StoreKit to finish, even if they still appear in the queue.
 
 For non-consumable products on Google Play, disable `iap.auto_finish_transactions` and acknowledge the purchase with `iap.acknowledge()`. Automatic fulfillment can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
 

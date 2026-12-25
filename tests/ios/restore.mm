@@ -221,6 +221,58 @@ static void TestRestore()
     Lua("expect('ok0')");
 }
 
+static void TestPendingScanFromRestoreCallback()
+{
+    Instance *ui, *player;
+    PrepareRestore(ui, player);
+    Use("player");
+    Lua(R"(
+        iap.set_listener(function(self, transaction, err)
+            assert(self == player and not err)
+            record(transaction.trans_ident)
+        end)
+    )");
+    Use("ui");
+
+    const int finishes = store.finishes;
+    TestTransaction* pending = Transaction(@"vip");
+    pending.transactionIdentifier = @"older";
+    store.transactions = @[pending];
+    Lua(R"(
+        assert(iap.restore(function(...)
+            done(...)
+            iap.process_pending_transactions()
+        end))
+    )");
+
+    // Both entries are still in StoreKit's queue when the callback scans it.
+    TestTransaction* fresh = Transaction(@"vip");
+    fresh.transactionIdentifier = @"current";
+    fresh.originalTransaction = pending.originalTransaction;
+    store.transactions = @[pending, fresh];
+    Notify(store.transactions);
+    assert(store.finishes == finishes + 1 && store.lastFinished == (SKPaymentTransaction*)fresh);
+    Complete();
+    Update();
+    Lua("expect('current,ok1')");
+    Update();
+    Lua("expect('older')");
+    assert(store.finishes == finishes + 2 && store.lastFinished == (SKPaymentTransaction*)pending);
+
+    // StoreKit can supply a new object for the same ID before confirming removal.
+    TestTransaction* replay = Transaction(@"vip");
+    replay.transactionIdentifier = fresh.transactionIdentifier;
+    replay.originalTransaction = pending.originalTransaction;
+    store.transactions = @[pending, replay];
+    Lua("iap.process_pending_transactions()");
+    Notify(store.transactions);
+    Update();
+    Lua("expect('')");
+    assert(store.finishes == finishes + 2);
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:store.transactions];
+    store.transactions = nil;
+}
+
 static void EndSession(ExtensionAppExitCode status)
 {
     FinalizeIAP(&params);
@@ -368,6 +420,7 @@ int main()
         store = [[TestQueue alloc] init];
         const char* config = "[iap]\nauto_finish_transactions=0\n";
         RunTest(config, TestRestore);
+        RunTest(config, TestPendingScanFromRestoreCallback);
         RunTest(config, TestStoreKitReboot);
         [store release];
         puts("PASS: iOS restore");
