@@ -210,29 +210,73 @@ If you want to simulate non-consumable products on Amazon you need to make sure 
 
 Calls to `iap.buy()` and `iap.set_listener()` will return all non-finished purchases on Google Play. (This will not happen on iOS)
 
-On iOS, `iap.restore()` delivers restorable purchases with state `TRANS_STATE_RESTORED`. On Google Play, it queries currently owned purchases and delivers each with its purchase state. On Amazon, it requests purchase receipts and delivers them with state `TRANS_STATE_PURCHASED`.
+## Restoring purchases
 
-On Google Play, register a purchase listener with `iap.set_listener()` before restoring. Pass the optional completion callback from a live script instance, for example in `on_message()`. Keep the scripts that own both callbacks alive until the restore finishes. If the extension cannot register the completion callback, `iap.restore()` raises a Lua error before querying the store. Its boolean return value indicates whether the store supports restoring purchases.
+Register a purchase listener with `iap.set_listener()` before restoring. On iOS and Google Play, you can use the same `iap.restore(callback)` call. The extension calls `callback(self, count, err)` once after delivering the transaction events for that request to the listener. You can still call `iap.restore()` without a callback. Both forms return a boolean indicating whether the store supports restoring purchases.
 
-On success, `count` is the number of transactions delivered to the purchase listener for this restore, or `0` for an empty restore. If billing fails, a transaction cannot reach a live listener, or the listener raises an error, the completion callback receives `count = nil` and an error table. Some transactions may already have reached the listener. With `iap.auto_finish_transactions` enabled, Google Play can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
+| Store | Events sent to the purchase listener | Completion |
+| --- | --- | --- |
+| App Store (iOS) | Restorable purchases with state `TRANS_STATE_RESTORED` | Requests run one at a time in call order, including calls without a callback. |
+| Google Play (Android) | Owned in-app products and subscriptions with their purchase states | Overlapping requests can finish in any order. Each callback counts only its own request. |
+| Amazon (Android) | Purchase receipts with state `TRANS_STATE_PURCHASED` | Listener only. |
+| Facebook | No restore support | `iap.restore()` returns `false`. |
+
+Call `iap.restore(callback)` from a live script instance, for example in `on_message()`. If registration fails, the call raises a Lua error before querying the store. Keep both scripts alive until completion. A callback whose script has been deleted cannot run. You can retry from the completion callback.
+
+- On success, `err` is `nil` and `count` is the number of transactions delivered to the listener for this request. An empty restore returns `0`.
+- On failure, `count` is `nil` and `err` contains an `error` message and a `reason` code. A cancellation has `err.reason == iap.REASON_USER_CANCELED`. Google Play billing errors also include `billing_code` and `billing_message`.
+- If a transaction cannot reach a live listener or the listener raises a Lua error, completion reports a failure even if the store succeeded. Some transactions may already have reached the listener.
+
+For non-consumable products on Google Play, disable `iap.auto_finish_transactions` and acknowledge the purchase with `iap.acknowledge()`. Automatic fulfillment can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
+
+### Checking a non-consumable product
+
+The count covers all products. To check for VIP ownership, match `transaction.ident` in your purchase listener and read the resulting ownership state on successful completion. Treat an error as unknown ownership. If your game verifies purchases asynchronously, also wait for that verification. Restore the entitlement without repeating a one-time bonus. Persist the bonus grant when you fulfill a verified new purchase.
 
 ```lua
+local VIP = "com.example.vip"
+
+local function purchase_listener(self, transaction, err)
+    if not err and transaction.ident == VIP and
+       (transaction.state == iap.TRANS_STATE_RESTORED or
+        transaction.state == iap.TRANS_STATE_PURCHASED) then
+        self.owns_vip = true
+    end
+    -- Continue normal purchase verification and fulfillment here.
+end
+
+function init(self)
+    iap.set_listener(purchase_listener)
+end
+
 local function restore_complete(self, count, err)
     if err then
-        print(err.error)
+        print("Ownership check failed", err.reason, err.error)
+    elseif self.owns_vip then
+        print("VIP already owned")
     elseif count == 0 then
         print("No purchases to restore")
     else
-        print("Transactions delivered", count)
+        print("Restored other products", count)
     end
 end
 
 function on_message(self, message_id)
     if message_id == hash("restore_purchases") then
-        iap.restore(restore_complete)
+        if iap.RESTORE_CALLBACK_SUPPORTED then
+            iap.restore(restore_complete)
+        else
+            iap.restore() -- Listener only. Ownership check remains unresolved.
+        end
     end
 end
 ```
+
+### Detecting callback support
+
+This version sets `iap.RESTORE_CALLBACK_SUPPORTED` to `true` on iOS and Google Play. Google Play already supports the three-argument callback in 8.6.0, which predates the flag. Older iOS builds can accept an extra argument and silently ignore it, so a `true` return from `iap.restore()` cannot establish callback support.
+
+If migrating from an iOS fork with `iap.APPLE_RESTORE_RESULTS`, check `iap.RESTORE_CALLBACK_SUPPORTED` in the Apple branch and change `finished(self, err)` to `finished(self, count, err)`. If your code calls the handler directly after a registration failure, pass `finished(nil, nil, err)`. An old two-argument handler would misread both outcomes because Lua treats `0` as truthy and failures put `nil` in the second argument. Keep the two-argument handler only for builds using the old fork.
 
 
 ## Troubleshooting

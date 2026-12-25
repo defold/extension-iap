@@ -73,7 +73,25 @@ void IAP_PushError(lua_State* L, const char* error, int reason)
     }
 }
 
-void IAP_PushConstants(lua_State* L)
+void IAP_PushBillingError(lua_State* L, const char* error, const IAPCommand* cmd)
+{
+    ErrorReason reason = REASON_UNSPECIFIED;
+    if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_USER_CANCELED)
+        reason = REASON_USER_CANCELED;
+    else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_ITEM_ALREADY_OWNED)
+        reason = REASON_ITEM_ALREADY_OWNED;
+
+    IAP_PushError(L, error, reason);
+    if (cmd->m_HasBillingResult)
+    {
+        lua_pushinteger(L, cmd->m_BillingCode);
+        lua_setfield(L, -2, "billing_code");
+        lua_pushstring(L, cmd->m_BillingMessage ? cmd->m_BillingMessage : "");
+        lua_setfield(L, -2, "billing_message");
+    }
+}
+
+void IAP_PushConstants(lua_State* L, bool restore_callback_supported)
 {
     #define SETCONSTANT(name) \
             lua_pushnumber(L, (lua_Number) name); \
@@ -95,6 +113,130 @@ void IAP_PushConstants(lua_State* L)
         SETCONSTANT(PROVIDER_ID_FACEBOOK)
 
     #undef SETCONSTANT
+
+    if (restore_callback_supported)
+    {
+        lua_pushboolean(L, 1);
+        lua_setfield(L, -2, "RESTORE_CALLBACK_SUPPORTED");
+    }
+}
+
+dmScript::LuaCallbackInfo* IAP_CreateRestoreCallback(lua_State* L)
+{
+    DM_LUA_STACK_CHECK(L, 0);
+    if (lua_isnoneornil(L, 1))
+        return 0;
+
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    dmScript::LuaCallbackInfo* callback = dmScript::IsInstanceValid(L) ? dmScript::CreateCallback(L, 1) : 0;
+    if (!callback)
+    {
+        DM_LUA_ERROR("iap.restore() could not register the callback. Call it from a live script instance.");
+    }
+    return callback;
+}
+
+uint64_t IAPRequests::Add(dmScript::LuaCallbackInfo* callback)
+{
+    if (m_Pending.Full())
+        m_Pending.OffsetCapacity(4);
+    IAPPendingRequest request = { ++m_NextId, callback, 0 };
+    m_Pending.Push(request);
+    return request.m_Id;
+}
+
+uint64_t IAPRequests::FirstId() const
+{
+    return m_Pending.Empty() ? 0 : m_Pending[0].m_Id;
+}
+
+uint32_t IAPRequests::Find(uint64_t id) const
+{
+    for (uint32_t i = 0; i < m_Pending.Size(); ++i)
+    {
+        if (m_Pending[i].m_Id == id)
+            return i;
+    }
+    return m_Pending.Size();
+}
+
+bool IAPRequests::Take(uint64_t id, IAPPendingRequest* request)
+{
+    const uint32_t index = Find(id);
+    if (index == m_Pending.Size())
+    {
+        dmLogWarning("Received IAP result for an unknown or completed request");
+        return false;
+    }
+
+    // Detach before entering Lua, preserving the order of queued StoreKit requests.
+    *request = m_Pending[index];
+    IAPPendingRequest* first = m_Pending.Begin() + index;
+    memmove(first, first + 1, (m_Pending.Size() - index - 1) * sizeof(*first));
+    m_Pending.Pop();
+    return true;
+}
+
+void IAPRequests::RecordDelivery(uint64_t id)
+{
+    if (!id)
+        return;
+    // The listener can enqueue another restore and reallocate the array.
+    const uint32_t index = Find(id);
+    if (index < m_Pending.Size())
+        ++m_Pending[index].m_DeliveredTransactions;
+}
+
+static void InvokeRestoreCallback(const IAPPendingRequest& request, const IAPCommand* cmd)
+{
+    dmScript::LuaCallbackInfo* callback = request.m_Callback;
+    if (!dmScript::IsCallbackValid(callback))
+        return;
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+    DM_LUA_STACK_CHECK(L, 0);
+    if (!dmScript::SetupCallback(callback))
+        return;
+
+    if (cmd->m_ResponseCode != BILLING_RESPONSE_RESULT_OK)
+    {
+        lua_pushnil(L);
+        IAP_PushBillingError(L, "failed to restore purchases", cmd);
+    }
+    else if (request.m_DeliveredTransactions != cmd->m_TransactionCount)
+    {
+        lua_pushnil(L);
+        IAP_PushError(L, "failed to deliver restored purchases to the purchase listener", REASON_UNSPECIFIED);
+    }
+    else
+    {
+        lua_pushinteger(L, request.m_DeliveredTransactions);
+        lua_pushnil(L);
+    }
+    dmScript::PCall(L, 3, 0);
+    dmScript::TeardownCallback(callback);
+}
+
+bool IAPRequests::FinishRestore(const IAPCommand* cmd)
+{
+    IAPPendingRequest request;
+    if (!Take(cmd->m_RequestId, &request))
+        return false;
+    if (request.m_Callback)
+    {
+        InvokeRestoreCallback(request, cmd);
+        dmScript::DestroyCallback(request.m_Callback);
+    }
+    return true;
+}
+
+void IAPRequests::Clear()
+{
+    for (uint32_t i = 0; i < m_Pending.Size(); ++i)
+    {
+        if (m_Pending[i].m_Callback)
+            dmScript::DestroyCallback(m_Pending[i].m_Callback);
+    }
+    m_Pending.SetCapacity(0);
 }
 
 void IAP_FinishCountryRequest(dmScript::LuaCallbackInfo* callback, const char* country, const char* unavailable_error)

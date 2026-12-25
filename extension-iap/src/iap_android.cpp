@@ -10,13 +10,6 @@
 
 #define LIB_NAME "iap"
 
-struct IAPPendingRequest
-{
-    uint64_t m_Id;
-    dmScript::LuaCallbackInfo* m_Callback;
-    int32_t m_DeliveredTransactions;
-};
-
 struct IAP
 {
     IAP()
@@ -43,8 +36,7 @@ struct IAP
     jmethodID       m_FinishTransaction;
 
     IAPCommandQueue m_CommandQueue;
-    dmArray<IAPPendingRequest> m_PendingRequests;
-    uint64_t m_NextRequestId;
+    IAPRequests     m_PendingRequests;
 };
 
 static IAP g_IAP;
@@ -52,17 +44,7 @@ static IAP g_IAP;
 static uint64_t AddPendingRequest(lua_State* L, int callback_index)
 {
     dmScript::LuaCallbackInfo* callback = dmScript::CreateCallback(L, callback_index);
-    if (!callback)
-    {
-        return 0;
-    }
-    IAPPendingRequest request = { ++g_IAP.m_NextRequestId, callback, 0 };
-    if (g_IAP.m_PendingRequests.Full())
-    {
-        g_IAP.m_PendingRequests.OffsetCapacity(4);
-    }
-    g_IAP.m_PendingRequests.Push(request);
-    return request.m_Id;
+    return callback ? g_IAP.m_PendingRequests.Add(callback) : 0;
 }
 
 static int IAP_ProcessPendingTransactions(lua_State* L)
@@ -216,16 +198,8 @@ static int IAP_Restore(lua_State* L)
     DM_LUA_STACK_CHECK(L, 1);
 
     const bool google_play = g_IAP.m_ProviderId == PROVIDER_ID_GOOGLE;
-    uint64_t request_id = 0;
-    if (google_play && !lua_isnoneornil(L, 1))
-    {
-        luaL_checktype(L, 1, LUA_TFUNCTION);
-        request_id = AddPendingRequest(L, 1);
-        if (request_id == 0)
-        {
-            return DM_LUA_ERROR("iap.restore() could not register the callback. Call it from a live script instance.");
-        }
-    }
+    dmScript::LuaCallbackInfo* callback = google_play ? IAP_CreateRestoreCallback(L) : 0;
+    const uint64_t request_id = callback ? g_IAP.m_PendingRequests.Add(callback) : 0;
 
     dmAndroid::ThreadAttacher threadAttacher;
     JNIEnv* env = threadAttacher.GetEnv();
@@ -359,72 +333,22 @@ JNIEXPORT void JNICALL Java_com_defold_iap_IapJNI_nativeOnRestoreResult(JNIEnv* 
 }
 #endif
 
-static ErrorReason BillingResponseToErrorReason(BillingResponse response)
-{
-    switch (response)
-    {
-    case BILLING_RESPONSE_RESULT_ITEM_ALREADY_OWNED:
-        return REASON_ITEM_ALREADY_OWNED;
-    case BILLING_RESPONSE_RESULT_USER_CANCELED:
-        return REASON_USER_CANCELED;
-    default:
-        return REASON_UNSPECIFIED;
-    }
-}
-
-static void PushBillingError(lua_State* L, const char* error, int reason, const IAPCommand* cmd)
-{
-    IAP_PushError(L, error, reason);
-    if (cmd->m_HasBillingResult)
-    {
-        lua_pushinteger(L, cmd->m_BillingCode);
-        lua_setfield(L, -2, "billing_code");
-        lua_pushstring(L, cmd->m_BillingMessage ? cmd->m_BillingMessage : "");
-        lua_setfield(L, -2, "billing_message");
-    }
-}
-
-static uint32_t FindPendingRequestIndex(uint64_t request_id)
-{
-    for (uint32_t i = 0; i < g_IAP.m_PendingRequests.Size(); ++i)
-    {
-        if (g_IAP.m_PendingRequests[i].m_Id == request_id)
-        {
-            return i;
-        }
-    }
-    return g_IAP.m_PendingRequests.Size();
-}
-
 static void PushRequestError(lua_State* L, const IAPCommand* cmd)
 {
     const char* error = "failed to fetch product";
-    if (cmd->m_Command == IAP_RESTORE_RESULT) {
-        error = "failed to restore purchases";
-    } else if (cmd->m_Command == IAP_COUNTRY_RESULT) {
+    if (cmd->m_Command == IAP_COUNTRY_RESULT) {
         error = "failed to get store country";
     }
 
     dmLogError("IAP: %s (response %d)", error, cmd->m_ResponseCode);
     lua_pushnil(L);
-    PushBillingError(L, error, BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
+    IAP_PushBillingError(L, error, cmd);
 }
 
-static void PushRequestResult(lua_State* L, const IAPCommand* cmd, int32_t delivered_transactions)
+static void PushRequestResult(lua_State* L, const IAPCommand* cmd)
 {
     if (cmd->m_ResponseCode != BILLING_RESPONSE_RESULT_OK) {
         PushRequestError(L, cmd);
-        return;
-    }
-
-    if (cmd->m_Command == IAP_RESTORE_RESULT) {
-        if (delivered_transactions == cmd->m_TransactionCount) {
-            lua_pushinteger(L, delivered_transactions);
-            lua_pushnil(L);
-        } else {
-            lua_pushnil(L);
-            IAP_PushError(L, "failed to deliver restored purchases to the purchase listener", REASON_UNSPECIFIED);
-        }
         return;
     }
 
@@ -444,15 +368,12 @@ static void PushRequestResult(lua_State* L, const IAPCommand* cmd, int32_t deliv
 
 static void HandleRequestResult(const IAPCommand* cmd)
 {
-    const uint32_t index = FindPendingRequestIndex(cmd->m_RequestId);
-    if (index == g_IAP.m_PendingRequests.Size())
+    IAPPendingRequest request;
+    if (!g_IAP.m_PendingRequests.Take(cmd->m_RequestId, &request))
     {
-        dmLogWarning("Received IAP result for an unknown or completed request");
         return;
     }
 
-    const IAPPendingRequest request = g_IAP.m_PendingRequests[index];
-    g_IAP.m_PendingRequests.EraseSwap(index);
     dmScript::LuaCallbackInfo* callback = request.m_Callback;
     lua_State* L = dmScript::GetCallbackLuaContext(callback);
     int top = lua_gettop(L);
@@ -464,7 +385,7 @@ static void HandleRequestResult(const IAPCommand* cmd)
         return;
     }
 
-    PushRequestResult(L, cmd, request.m_DeliveredTransactions);
+    PushRequestResult(L, cmd);
     dmScript::PCall(L, 3, 0);
 
     dmScript::TeardownCallback(callback);
@@ -499,25 +420,21 @@ static void HandlePurchaseResult(const IAPCommand* cmd)
     } else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_OK) {
         dmLogError("IAP error, purchase response was null");
         lua_pushnil(L);
-        PushBillingError(L, "purchase response was null", REASON_UNSPECIFIED, cmd);
+        IAP_PushBillingError(L, "purchase response was null", cmd);
     } else if (cmd->m_ResponseCode == BILLING_RESPONSE_RESULT_USER_CANCELED) {
         lua_pushnil(L);
-        PushBillingError(L, "user canceled purchase", REASON_USER_CANCELED, cmd);
+        IAP_PushBillingError(L, "user canceled purchase", cmd);
     } else {
         dmLogError("IAP error %d", cmd->m_ResponseCode);
         lua_pushnil(L);
-        PushBillingError(L, "failed to buy product", BillingResponseToErrorReason((BillingResponse)cmd->m_ResponseCode), cmd);
+        IAP_PushBillingError(L, "failed to buy product", cmd);
     }
 
     const int status = dmScript::PCall(L, 3, 0);
     dmScript::TeardownCallback(callback);
 
-    if (cmd->m_RequestId && has_transaction && status == 0) {
-        // The listener can start another restore, so look up the request after calling Lua.
-        const uint32_t index = FindPendingRequestIndex(cmd->m_RequestId);
-        if (index < g_IAP.m_PendingRequests.Size()) {
-            ++g_IAP.m_PendingRequests[index].m_DeliveredTransactions;
-        }
+    if (has_transaction && status == 0) {
+        g_IAP.m_PendingRequests.RecordDelivery(cmd->m_RequestId);
     }
 
     assert(top == lua_gettop(L));
@@ -570,7 +487,7 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
     int top = lua_gettop(L);
     luaL_register(L, LIB_NAME, IAP_methods);
 
-    IAP_PushConstants(L);
+    IAP_PushConstants(L, g_IAP.m_ProviderId == PROVIDER_ID_GOOGLE);
 
     lua_pop(L, 1);
     assert(top == lua_gettop(L));
@@ -590,8 +507,10 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
     {
     case IAP_PRODUCT_RESULT:
     case IAP_COUNTRY_RESULT:
-    case IAP_RESTORE_RESULT:
         HandleRequestResult(cmd);
+        break;
+    case IAP_RESTORE_RESULT:
+        g_IAP.m_PendingRequests.FinishRestore(cmd);
         break;
     case IAP_PURCHASE_RESULT:
         HandlePurchaseResult(cmd);
@@ -620,9 +539,7 @@ static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
     env->CallVoidMethod(g_IAP.m_IAPJNI, g_IAP.m_Invalidate);
     env->CallVoidMethod(g_IAP.m_IAP, g_IAP.m_Stop);
 
-    for (uint32_t i = 0; i < g_IAP.m_PendingRequests.Size(); ++i)
-        dmScript::DestroyCallback(g_IAP.m_PendingRequests[i].m_Callback);
-    g_IAP.m_PendingRequests.SetCapacity(0);
+    g_IAP.m_PendingRequests.Clear();
 
     // Producers are stopped. Discard responses without invoking Lua during finalization.
     for (uint32_t i = 0; i < g_IAP.m_CommandQueue.m_Commands.Size(); ++i)

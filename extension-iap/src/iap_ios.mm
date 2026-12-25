@@ -6,7 +6,6 @@
 #include "iap_private.h"
 
 #import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import <StoreKit/StoreKit.h>
 
 #define LIB_NAME "iap"
@@ -14,7 +13,12 @@
 struct IAP;
 
 @interface SKPaymentTransactionObserver : NSObject<SKPaymentTransactionObserver>
+{
+    uint64_t _restoreRequestId;
+    int32_t _restoredTransactions;
+}
     @property IAP* m_IAP;
+    - (void)startRestore:(uint64_t)requestId;
 @end
 
 struct IAPCountryRequest
@@ -34,6 +38,9 @@ struct IAP
     bool                            m_AutoFinishTransactions;
     NSMutableDictionary*            m_PendingTransactions;
     dmScript::LuaCallbackInfo*      m_Listener;
+    dmScript::LuaCallbackInfo*      m_CallingListener;
+    IAPRequests                     m_RestoreRequests;
+    bool                            m_Restoring;
     IAPCommandQueue                 m_CommandQueue;
     IAPCommandQueue                 m_ObservableQueue;
     SKPaymentTransactionObserver*   m_Observer;
@@ -98,13 +105,13 @@ static void IAP_FreeTransaction(IAPTransaction* transaction)
     if (transaction->m_OriginalTransaction) {
         IAP_FreeTransaction(transaction->m_OriginalTransaction);
     }
-    delete transaction->m_OriginalTransaction;
     free((void*)transaction->ident);
     free((void*)transaction->date);
     free((void*)transaction->trans_ident);
     free((void*)transaction->receipt);
     free((void*)transaction->original_trans);
     free((void*)transaction->error);
+    delete transaction;
 }
 
 
@@ -316,22 +323,18 @@ static void PushTransaction(lua_State* L, IAPTransaction* transaction)
 }
 
 
-static void HandlePurchaseResult(IAPCommand* cmd)
+static bool HandlePurchaseResult(IAPTransaction* transaction)
 {
-    IAPTransaction* transaction = (IAPTransaction*)cmd->m_Data;
-
-    if (!dmScript::IsCallbackValid(cmd->m_Callback)) {
-        dmLogError("No callback set");
-        return;
+    // The listener may have been replaced since StoreKit queued this transaction.
+    dmScript::LuaCallbackInfo* callback = g_IAP.m_Listener;
+    if (!callback || !dmScript::IsCallbackValid(callback)) {
+        return false;
     }
 
-    lua_State* L = dmScript::GetCallbackLuaContext(cmd->m_Callback);
-    int top = lua_gettop(L);
-
-    if (!dmScript::SetupCallback(cmd->m_Callback))
-    {
-        assert(top == lua_gettop(L));
-        return;
+    lua_State* L = dmScript::GetCallbackLuaContext(callback);
+    DM_LUA_STACK_CHECK(L, 0);
+    if (!dmScript::SetupCallback(callback)) {
+        return false;
     }
 
     PushTransaction(L, transaction);
@@ -343,24 +346,37 @@ static void HandlePurchaseResult(IAPCommand* cmd)
         lua_pushnil(L);
     }
 
-    dmScript::PCall(L, 3, 0);
-
-    dmScript::TeardownCallback(cmd->m_Callback);
-
-    IAP_FreeTransaction(transaction);
-
-    delete transaction;
-    assert(top == lua_gettop(L));
+    g_IAP.m_CallingListener = callback;
+    const int status = dmScript::PCall(L, 3, 0);
+    dmScript::TeardownCallback(callback);
+    g_IAP.m_CallingListener = 0;
+    if (callback != g_IAP.m_Listener) {
+        dmScript::DestroyCallback(callback);
+    }
+    return status == 0;
 }
 
-static void processTransactions(IAP* iap, NSArray* transactions) {
-    for (SKPaymentTransaction* transaction in transactions) {
+@implementation SKPaymentTransactionObserver
+
+- (void)processTransactions:(NSArray*)transactions fromStoreKit:(bool)fromStoreKit
+{
+    @synchronized(self) {
+        IAP* iap = self.m_IAP;
+        if (!iap) {
+            return;
+        }
+        for (SKPaymentTransaction* transaction in transactions) {
             if ((!iap->m_AutoFinishTransactions) && (transaction.transactionState == SKPaymentTransactionStatePurchased)) {
                 NSData *data = [transaction.transactionIdentifier dataUsingEncoding:NSUTF8StringEncoding];
                 uint64_t trans_id_hash = dmHashBuffer64((const char*) [data bytes], [data length]);
                 [iap->m_PendingTransactions setObject:transaction forKey:[NSNumber numberWithInteger:trans_id_hash] ];
             }
 
+            // Count every restored update so a missing listener causes a delivery error.
+            const bool restored = fromStoreKit && _restoreRequestId && transaction.transactionState == SKPaymentTransactionStateRestored;
+            if (restored) {
+                ++_restoredTransactions;
+            }
             if (!iap->m_Listener)
                 continue;
 
@@ -368,15 +384,15 @@ static void processTransactions(IAP* iap, NSArray* transactions) {
             CopyTransaction(transaction, iap_transaction);
 
             IAPCommand cmd;
-            cmd.m_Callback = iap->m_Listener;
             cmd.m_Command = IAP_PURCHASE_RESULT;
+            cmd.m_RequestId = restored ? _restoreRequestId : 0;
             cmd.m_Data = iap_transaction;
             IAP_Queue_Push(&iap->m_ObservableQueue, &cmd);
 
             switch (transaction.transactionState)
             {
                 case SKPaymentTransactionStatePurchased:
-                    if (g_IAP.m_AutoFinishTransactions) {
+                    if (iap->m_AutoFinishTransactions) {
                         [[SKPaymentQueue defaultQueue] finishTransaction:transaction];
                     }
                     break;
@@ -389,21 +405,59 @@ static void processTransactions(IAP* iap, NSArray* transactions) {
                 default:
                     break;
             }
+        }
     }
 }
+
+- (void)paymentQueue:(SKPaymentQueue*)queue updatedTransactions:(NSArray*)transactions
+{
+    [self processTransactions:transactions fromStoreKit:true];
+}
+
+- (void)startRestore:(uint64_t)requestId
+{
+    @synchronized(self) {
+        _restoreRequestId = requestId;
+        _restoredTransactions = 0;
+    }
+    [[SKPaymentQueue defaultQueue] restoreCompletedTransactions];
+}
+
+- (void)queueRestoreResult:(BillingResponse)result
+{
+    @synchronized(self) {
+        IAP* iap = self.m_IAP;
+        if (!iap || !_restoreRequestId) {
+            return;
+        }
+        // Use the purchase FIFO even when all notifications arrive within one frame.
+        IAPCommand cmd;
+        cmd.m_Command = IAP_RESTORE_RESULT;
+        cmd.m_RequestId = _restoreRequestId;
+        _restoreRequestId = 0;
+        cmd.m_ResponseCode = result;
+        cmd.m_TransactionCount = _restoredTransactions;
+        IAP_Queue_Push(&iap->m_ObservableQueue, &cmd);
+    }
+}
+
+- (void)paymentQueueRestoreCompletedTransactionsFinished:(SKPaymentQueue*)queue
+{
+    [self queueRestoreResult:BILLING_RESPONSE_RESULT_OK];
+}
+
+- (void)paymentQueue:(SKPaymentQueue*)queue restoreCompletedTransactionsFailedWithError:(NSError*)error
+{
+    const bool canceled = [error.domain isEqualToString:SKErrorDomain] && error.code == SKErrorPaymentCancelled;
+    [self queueRestoreResult:canceled ? BILLING_RESPONSE_RESULT_USER_CANCELED : BILLING_RESPONSE_RESULT_ERROR];
+}
+@end
 
 static int IAP_ProcessPendingTransactions(lua_State* L)
 {
-    processTransactions(&g_IAP, [SKPaymentQueue defaultQueue].transactions);
+    [g_IAP.m_Observer processTransactions:[SKPaymentQueue defaultQueue].transactions fromStoreKit:false];
     return 0;
 }
-
-@implementation SKPaymentTransactionObserver
-    - (void)paymentQueue:(SKPaymentQueue *)queue updatedTransactions:(NSArray *)transactions
-    {
-        processTransactions(self.m_IAP, transactions);
-    }
-@end
 
 static int IAP_List(lua_State* L)
 {
@@ -496,14 +550,23 @@ static int IAP_Finish(lua_State* L)
     return 0;
 }
 
+static void StartNextRestore()
+{
+    const uint64_t id = g_IAP.m_RestoreRequests.FirstId();
+    g_IAP.m_Restoring = id != 0;
+    if (id) {
+        [g_IAP.m_Observer startRestore:id];
+    }
+}
+
 static int IAP_Restore(lua_State* L)
 {
-    // TODO: Missing callback here for completion/error
-    // See callback under "Handling Restored Transactions"
-    // https://developer.apple.com/library/ios/documentation/StoreKit/Reference/SKPaymentTransactionObserver_Protocol/Reference/Reference.html
-    int top = lua_gettop(L);
-    [[SKPaymentQueue defaultQueue] restoreCompletedTransactions];
-    assert(top == lua_gettop(L));
+    DM_LUA_STACK_CHECK(L, 1);
+    // StoreKit has no request IDs. Serialize all restores, including callback-free calls.
+    g_IAP.m_RestoreRequests.Add(IAP_CreateRestoreCallback(L));
+    if (!g_IAP.m_Restoring) {
+        StartNextRestore();
+    }
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -511,11 +574,15 @@ static int IAP_Restore(lua_State* L)
 static int IAP_SetListener(lua_State* L)
 {
     IAP* iap = &g_IAP;
-
-    if (iap->m_Listener)
-        dmScript::DestroyCallback(iap->m_Listener);
-
-    iap->m_Listener = dmScript::CreateCallback(L, 1);
+    dmScript::LuaCallbackInfo* previous = iap->m_Listener;
+    dmScript::LuaCallbackInfo* listener = dmScript::CreateCallback(L, 1);
+    @synchronized(iap->m_Observer) {
+        iap->m_Listener = listener;
+    }
+    // A listener can replace itself. In that case HandlePurchaseResult owns teardown.
+    if (previous && previous != iap->m_CallingListener) {
+        dmScript::DestroyCallback(previous);
+    }
     return 0;
 }
 
@@ -605,7 +672,7 @@ static dmExtension::Result InitializeIAP(dmExtension::Params* params)
     assert((int)TRANS_STATE_FAILED == (int)SKPaymentTransactionStateFailed);
     assert((int)TRANS_STATE_RESTORED == (int)SKPaymentTransactionStateRestored);
 
-    IAP_PushConstants(L);
+    IAP_PushConstants(L, true);
 
     lua_pop(L, 1);
     assert(top == lua_gettop(L));
@@ -626,7 +693,19 @@ static void IAP_OnCommand(IAPCommand* cmd, void*)
         HandleProductResult(cmd);
         break;
     case IAP_PURCHASE_RESULT:
-        HandlePurchaseResult(cmd);
+    {
+        IAPTransaction* transaction = (IAPTransaction*)cmd->m_Data;
+        if (HandlePurchaseResult(transaction)) {
+            g_IAP.m_RestoreRequests.RecordDelivery(cmd->m_RequestId);
+        }
+        IAP_FreeTransaction(transaction);
+        break;
+    }
+    case IAP_RESTORE_RESULT:
+        // Keep m_Restoring set during Lua dispatch so a retry only starts once.
+        if (g_IAP.m_RestoreRequests.FinishRestore(cmd)) {
+            StartNextRestore();
+        }
         break;
 
     default:
@@ -646,6 +725,25 @@ static dmExtension::Result UpdateIAP(dmExtension::Params* params)
 
 static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
 {
+    // Wait for in-flight StoreKit notifications and detach before destroying the queue.
+    if (g_IAP.m_Observer) {
+        @synchronized(g_IAP.m_Observer) {
+            g_IAP.m_Observer.m_IAP = 0;
+        }
+        [[SKPaymentQueue defaultQueue] removeTransactionObserver:g_IAP.m_Observer];
+        [g_IAP.m_Observer release];
+        g_IAP.m_Observer = nil;
+    }
+    for (uint32_t i = 0; i < g_IAP.m_ObservableQueue.m_Commands.Size(); ++i) {
+        IAPCommand& cmd = g_IAP.m_ObservableQueue.m_Commands[i];
+        if (cmd.m_Command == IAP_PURCHASE_RESULT) {
+            IAP_FreeTransaction((IAPTransaction*)cmd.m_Data);
+        }
+    }
+    g_IAP.m_ObservableQueue.m_Commands.SetCapacity(0);
+    g_IAP.m_RestoreRequests.Clear();
+    g_IAP.m_Restoring = false;
+
     [g_IAP.m_CountryQueue cancelAllOperations];
     [g_IAP.m_CountryQueue release];
     g_IAP.m_CountryQueue = nil;
@@ -665,12 +763,6 @@ static dmExtension::Result FinalizeIAP(dmExtension::Params* params)
     if (g_IAP.m_PendingTransactions) {
          [g_IAP.m_PendingTransactions release];
          g_IAP.m_PendingTransactions = 0;
-    }
-
-    if (g_IAP.m_Observer) {
-        [[SKPaymentQueue defaultQueue] removeTransactionObserver: g_IAP.m_Observer];
-        [g_IAP.m_Observer release];
-        g_IAP.m_Observer = 0;
     }
 
     IAP_Queue_Destroy(&g_IAP.m_CommandQueue);
