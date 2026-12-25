@@ -307,6 +307,8 @@
             type: number
             desc: The number of transactions delivered to the purchase listener for this restore,
                   zero for an empty restore, or `nil` on error.
+                  iOS excludes redeliveries of previously pending restored transactions.
+                  Google Play includes pending and unverified transactions in the count.
           - name: error
             type: table
             desc: A table with an `error` message and an IAP `reason` code, or `nil` on success.

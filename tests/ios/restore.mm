@@ -6,6 +6,7 @@
 @interface TestQueue : NSObject
 @property (assign) id<SKPaymentTransactionObserver> observer;
 @property (assign) NSArray* transactions;
+@property (assign) SKPaymentTransaction* lastFinished;
 @property int starts;
 @property int finishes;
 @end
@@ -20,7 +21,10 @@
     self.observer = nil;
 }
 - (void)restoreCompletedTransactions { ++self.starts; }
-- (void)finishTransaction:(SKPaymentTransaction*)transaction { ++self.finishes; }
+- (void)finishTransaction:(SKPaymentTransaction*)transaction {
+    self.lastFinished = transaction;
+    ++self.finishes;
+}
 @end
 
 static TestQueue* store;
@@ -34,20 +38,22 @@ static TestQueue* store;
 
 @interface TestTransaction : NSObject
 @property (assign) NSString* productIdentifier;
+@property (assign) NSString* transactionIdentifier;
 @property SKPaymentTransactionState transactionState;
 @property (assign) TestTransaction* originalTransaction;
 @end
 
 @implementation TestTransaction
 - (id)payment { return self; }
-- (NSString*)transactionIdentifier { return @"tx"; }
 - (NSDate*)transactionDate { return nil; }
 @end
 
 static TestTransaction* Transaction(NSString* product, SKPaymentTransactionState state = SKPaymentTransactionStateRestored)
 {
+    static unsigned nextId;
     TestTransaction* t = [[[TestTransaction alloc] init] autorelease];
     t.productIdentifier = product;
+    t.transactionIdentifier = [NSString stringWithFormat:@"tx%u", ++nextId];
     t.transactionState = state;
     if (state == SKPaymentTransactionStateRestored) {
         t.originalTransaction = Transaction(product, SKPaymentTransactionStatePurchased);
@@ -92,6 +98,7 @@ static void TestRestore()
     Lua("assert(iap.restore(done))");
     store.transactions = @[Transaction(@"pending")];
     Lua("iap.process_pending_transactions()");
+    store.transactions = nil;
     Notify(@[Transaction(@"new", SKPaymentTransactionStatePurchased), Transaction(@"vip")]);
     Update();
     Lua("expect('before,pending,new,vip')");
@@ -102,6 +109,26 @@ static void TestRestore()
     Update();
     Lua("expect('other,ok2')");
     assert(store.finishes == 4); // Manual fulfillment leaves the new purchase pending.
+
+    // The observer need not have seen an existing queue entry before the restore.
+    store.transactions = @[Transaction(@"previous")];
+    Lua("iap.restore(done)");
+    Notify(store.transactions);
+    Complete();
+    Update();
+    Lua("expect('ok0')");
+    assert(store.finishes == 4);
+    store.transactions = nil;
+
+    // Without an ID an update cannot be attributed safely to this request.
+    TestTransaction* unidentified = Transaction(@"vip");
+    unidentified.transactionIdentifier = nil;
+    Lua("iap.restore(done)");
+    Notify(@[unidentified]);
+    Complete();
+    Update();
+    Lua("expect('error')");
+    assert(store.finishes == 4);
 
     // Serialize legacy, callback, and explicit nil requests, including same-frame results.
     const int starts = store.starts;
@@ -254,25 +281,47 @@ static void TestStoreKitReboot()
     Lua("assert(iap.restore(done))");
     assert(store.starts == starts);
     const int finishes = store.finishes;
-    TestTransaction* pending = Transaction(@"old");
+    TestTransaction* pending = Transaction(@"vip");
+    store.transactions = @[pending];
     Notify(@[pending, Transaction(@"new", SKPaymentTransactionStatePurchased)]);
     Update();
     Lua("expect('new')");
     assert(store.finishes == finishes);
     Complete();
+    Notify(@[pending]); // Old completion queued, new restore still waiting for Update().
     Update();
     Lua("expect('')");
     assert(store.starts == starts + 1);
-    Notify(@[Transaction(@"vip")]);
+
+    // On foregrounding, StoreKit can replay the old transaction in a new
+    // object. It must not reach the listener as part of this empty restore.
+    TestTransaction* replay = Transaction(@"vip");
+    replay.transactionIdentifier = pending.transactionIdentifier;
+    replay.originalTransaction = pending.originalTransaction;
+    Notify(@[replay]);
+    Complete();
+    Update();
+    Lua("expect('ok0')");
+    assert(store.finishes == finishes);
+
+    // A real restore of the same original purchase has a new transaction ID.
+    Lua("assert(iap.restore(done))");
+    TestTransaction* fresh = Transaction(@"vip");
+    fresh.originalTransaction = pending.originalTransaction;
+    Notify(@[replay, fresh]);
+    Notify(@[fresh]); // Repeated before StoreKit confirms removal.
     Complete();
     Update();
     Lua("expect('vip,ok1')");
+    assert(store.finishes == finishes + 1 && store.lastFinished == (SKPaymentTransaction*)fresh);
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:@[(SKPaymentTransaction*)fresh]];
 
     // The undelivered transaction remains available to an explicit scan.
-    store.transactions = @[pending];
     Lua("iap.process_pending_transactions()");
     Update();
-    Lua("expect('old')");
+    Lua("expect('vip')");
+    assert(store.finishes == finishes + 2 && store.lastFinished == (SKPaymentTransaction*)pending);
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:store.transactions];
     store.transactions = nil;
 
     // A callback-free restore can outlive multiple Lua sessions. Its cancellation

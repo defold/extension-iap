@@ -229,21 +229,28 @@ Call `iap.restore(callback)` from a live script instance, for example in `on_mes
 
 On iOS, `sys.reboot()` discards the old Lua callbacks. If StoreKit is still restoring, the extension waits for that request to finish or fail before starting a new one. If StoreKit never responds, new restores stay queued. Treat a timeout as unknown ownership. A full app restart clears the queue so you can retry.
 
+If StoreKit redelivers an unfinished restored transaction during a new restore, the extension excludes that replay from the listener events and count for the new request. You can process older transactions separately with `iap.process_pending_transactions()` after completion. A fresh restore of the same product still counts.
+
 For non-consumable products on Google Play, disable `iap.auto_finish_transactions` and acknowledge the purchase with `iap.acknowledge()`. Automatic fulfillment can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
 
 ### Checking a non-consumable product
 
 The count covers all products. Match `transaction.ident` in the listener and track what you saw during this check separately from verified ownership. Listener events have no request ID. This example uses one script for both callbacks and runs one check at a time. Avoid starting purchases, other restores or pending transaction scans during the check.
 
-Discard partial results on failure or cancellation. Wait for any asynchronous receipt verification before updating entitlements. An empty restore alone cannot prove that a player never received a bonus. Persist the grant when fulfilling a verified new purchase and restore VIP without granting the bonus again.
+Google Play includes pending and unverified transactions in the count. If VIP is pending or unverified, ownership is unresolved. Discard partial results on failure or cancellation and wait for any asynchronous receipt verification before updating entitlements. An empty restore alone cannot prove that a player never received a bonus. Persist the grant when fulfilling a verified new purchase and restore VIP without granting the bonus again.
 
 ```lua
 local VIP = "com.example.vip"
 
 local function purchase_listener(self, transaction, err)
     local check = self.vip_check
-    if check and not err and transaction.ident == VIP and transaction.state == check.state then
-        check.seen = true
+    if check and not err and transaction.ident == VIP then
+        if transaction.state == check.state then
+            check.seen = true
+        elseif transaction.state == iap.TRANS_STATE_PURCHASING or
+               transaction.state == iap.TRANS_STATE_UNVERIFIED then
+            check.unresolved = true
+        end
     end
     -- Continue normal purchase verification and fulfillment here.
 end
@@ -261,6 +268,8 @@ local function restore_complete(self, count, err)
         print("No purchases to restore")
     elseif check.seen then
         print("VIP found during this check")
+    elseif check.unresolved then
+        print("VIP ownership is unresolved")
     else
         print("Restored other products", count)
     end
@@ -278,7 +287,8 @@ function on_message(self, message_id)
     local apple = iap.get_provider_id() == iap.PROVIDER_ID_APPLE
     self.vip_check = {
         state = apple and iap.TRANS_STATE_RESTORED or iap.TRANS_STATE_PURCHASED,
-        seen = false
+        seen = false,
+        unresolved = false
     }
     local ok, started = pcall(iap.restore, restore_complete)
     if not ok or not started then
