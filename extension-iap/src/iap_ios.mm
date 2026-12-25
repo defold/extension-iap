@@ -381,8 +381,8 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
     [super dealloc];
 }
 
-// StoreKit reports completion for the whole queue. Return true while an
-// unfinished restore from before sys.reboot() still owns the queue.
+// Keep observing both outstanding restores and removals across sys.reboot().
+// Only an unfinished native restore needs to delay the next request.
 - (bool)bindSession:(IAP*)iap
 {
     @synchronized(self) {
@@ -394,7 +394,7 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
             _restoreRequestId = 0;
             _restoredTransactions = 0;
         }
-        return _drainingRestore;
+        return _drainingRestore || _restoreIdsAwaitingRemoval.count != 0;
     }
 }
 
@@ -407,8 +407,13 @@ static bool HandlePurchaseResult(IAPTransaction* transaction)
     // asynchronous and the queue can still include IDs we already finished.
     if (identifier.length && [_restoreIdsAwaitingRemoval containsObject:identifier])
         return false;
-    if (!fromStoreKit)
+    if (!fromStoreKit) {
+        // A new restore can appear in the queue before updatedTransactions.
+        // Leave it for the observer to deliver and count against the request.
+        if (_restoreRequestId || _drainingRestore)
+            return identifier.length && [_pendingRestoreIds containsObject:identifier];
         return true;
+    }
 
     if (identifier.length) {
         if (_iap && _iap->m_Restoring && [_pendingRestoreIds containsObject:identifier])

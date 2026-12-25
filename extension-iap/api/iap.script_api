@@ -300,7 +300,9 @@
               a script instance that stays alive until completion.
               If registration fails, `iap.restore()` raises a Lua error before querying the store.
               On iOS you can call `iap.process_pending_transactions()` from this callback to process
-              older transactions. The scan skips restored transactions awaiting removal from StoreKit.
+              older transactions. During an active restore, scans leave new restored transactions
+              for the StoreKit observer to deliver and count. Scans skip restored transactions
+              awaiting removal from StoreKit, even across `sys.reboot()`.
         parameters:
           - name: self
             type: object

@@ -231,7 +231,9 @@ On iOS, `sys.reboot()` discards the old Lua callbacks. If StoreKit is still rest
 
 If StoreKit redelivers an unfinished restored transaction during a new restore, the extension excludes that replay from the listener events and count for the new request. A fresh restore of the same product still counts.
 
-On iOS, you can call `iap.process_pending_transactions()` from the restore callback to deliver older skipped transactions to the listener. The scan skips restored transactions the extension has already asked StoreKit to finish, even if they still appear in the queue.
+On iOS, `iap.process_pending_transactions()` can deliver older skipped transactions to the listener. During an active restore, a scan leaves newly appearing restored transactions for StoreKit's observer so they count toward the correct request. You can also scan from the restore callback.
+
+Once the extension asks StoreKit to finish a restored transaction, it skips that transaction until StoreKit confirms removal. This tracking survives `sys.reboot()` and allows new restores to start while removal is pending.
 
 For non-consumable products on Google Play, disable `iap.auto_finish_transactions` and acknowledge the purchase with `iap.acknowledge()`. Automatic fulfillment can consume a purchase even if no live listener receives it. A later restore cannot recover that consumed purchase.
 

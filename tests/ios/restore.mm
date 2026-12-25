@@ -95,8 +95,8 @@ static void TestRestore()
     Use("ui");
     // Ignore unrelated events and explicit scans when counting this request.
     Notify(@[Transaction(@"before")]);
-    Lua("assert(iap.restore(done))");
     store.transactions = @[Transaction(@"pending")];
+    Lua("assert(iap.restore(done))");
     Lua("iap.process_pending_transactions()");
     store.transactions = nil;
     Notify(@[Transaction(@"new", SKPaymentTransactionStatePurchased), Transaction(@"vip")]);
@@ -221,6 +221,50 @@ static void TestRestore()
     Lua("expect('ok0')");
 }
 
+static void TestEarlyPendingScan()
+{
+    Instance *ui, *player;
+    PrepareRestore(ui, player);
+    Use("player");
+    Lua("iap.set_listener(listener)");
+    Use("ui");
+
+    // The queue can show a fresh restore before updatedTransactions arrives.
+    // A scan may deliver the older entry, but must leave VIP for the observer.
+    const int finishes = store.finishes;
+    TestTransaction* older = Transaction(@"older");
+    store.transactions = @[older];
+    Lua("iap.restore(done)");
+    TestTransaction* fresh = Transaction(@"vip");
+    store.transactions = @[older, fresh];
+    Lua("iap.process_pending_transactions()");
+    Update();
+    Lua("expect('older')");
+    assert(store.finishes == finishes + 1 && store.lastFinished == (SKPaymentTransaction*)older);
+    Notify(store.transactions);
+    Complete();
+    Update();
+    Lua("expect('vip,ok1')");
+    assert(store.finishes == finishes + 2 && store.lastFinished == (SKPaymentTransaction*)fresh);
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:store.transactions];
+    store.transactions = nil;
+
+    // An early scan must not turn a delivery failure into an empty success.
+    player->valid = false;
+    Lua("iap.restore(done)");
+    store.transactions = @[Transaction(@"vip")];
+    Lua("iap.process_pending_transactions()");
+    Update();
+    assert(store.finishes == finishes + 2);
+    Notify(store.transactions);
+    Complete();
+    Update();
+    Lua("expect('error')");
+    player->valid = true;
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:store.transactions];
+    store.transactions = nil;
+}
+
 static void TestPendingScanFromRestoreCallback()
 {
     Instance *ui, *player;
@@ -273,13 +317,60 @@ static void TestPendingScanFromRestoreCallback()
     store.transactions = nil;
 }
 
-static void EndSession(ExtensionAppExitCode status)
+static void FinalizeApp(ExtensionAppExitCode status)
 {
-    FinalizeIAP(&params);
     dmExtension::AppParams app = {};
     app.m_ExitStatus = status;
     AppFinalizeIAP(&app);
+    if (status == EXTENSION_APP_EXIT_CODE_EXIT)
+        assert(!store.observer && !g_IAP.m_Observer);
+}
+
+static void EndSession(ExtensionAppExitCode status)
+{
+    FinalizeIAP(&params);
+    FinalizeApp(status);
     assert(!g_IAP.m_RestoreRequests.FirstId() && g_IAP.m_ObservableQueue.m_Commands.Empty());
+}
+
+static void TestRebootBeforeRemoval()
+{
+    Instance *ui, *player;
+    PrepareRestore(ui, player);
+    Use("player");
+    Lua("iap.set_listener(listener)");
+    Use("ui");
+    const int finishes = store.finishes;
+    Lua("iap.restore(done)");
+    store.transactions = @[Transaction(@"vip")];
+    Notify(store.transactions);
+    Complete();
+    Update();
+    Lua("expect('vip,ok1')");
+    assert(store.finishes == finishes + 1);
+
+    // StoreKit still lists the finished ID. Its removal must not block a new
+    // restore or allow a scan from the new callback to deliver it again.
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    InitializeIAP(&params);
+    Use("player");
+    Lua("iap.set_listener(listener)");
+    Use("ui");
+    const int starts = store.starts;
+    Lua("iap.restore(function(...) done(...) iap.process_pending_transactions() end)");
+    assert(store.starts == starts + 1);
+    Notify(store.transactions);
+    Complete();
+    Update();
+    Update();
+    Lua("expect('ok0')");
+    assert(store.finishes == finishes + 1);
+
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:store.transactions];
+    store.transactions = nil;
+    EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
+    assert(!store.observer);
+    InitializeIAP(&params);
 }
 
 static void TestStoreKitReboot()
@@ -297,7 +388,9 @@ static void TestStoreKitReboot()
         iap.restore(abandoned)
         iap.restore(abandoned)
     )");
-    Notify(@[Transaction(@"discard")]);
+    NSArray* discarded = @[Transaction(@"discard")];
+    Notify(discarded);
+    [store.observer paymentQueue:(SKPaymentQueue*)store removedTransactions:discarded];
     Complete();
     id<SKPaymentTransactionObserver> old = [store.observer retain];
     EndSession(EXTENSION_APP_EXIT_CODE_REBOOT);
@@ -410,18 +503,26 @@ static void TestStoreKitReboot()
 
     Lua("iap.restore(done)");
     EndSession(EXTENSION_APP_EXIT_CODE_EXIT);
-    assert(!store.observer && !g_IAP.m_Observer);
     InitializeIAP(&params);
+}
+
+static void RunIOSTest(void (*test)())
+{
+    RunTest("[iap]\nauto_finish_transactions=0\n", test);
+    // RunTest finalizes the Lua session. A full app exit also releases any
+    // observer waiting for StoreKit to acknowledge finished transactions.
+    FinalizeApp(EXTENSION_APP_EXIT_CODE_EXIT);
 }
 
 int main()
 {
     @autoreleasepool {
         store = [[TestQueue alloc] init];
-        const char* config = "[iap]\nauto_finish_transactions=0\n";
-        RunTest(config, TestRestore);
-        RunTest(config, TestPendingScanFromRestoreCallback);
-        RunTest(config, TestStoreKitReboot);
+        RunIOSTest(TestRestore);
+        RunIOSTest(TestEarlyPendingScan);
+        RunIOSTest(TestPendingScanFromRestoreCallback);
+        RunIOSTest(TestRebootBeforeRemoval);
+        RunIOSTest(TestStoreKitReboot);
         [store release];
         puts("PASS: iOS restore");
     }
