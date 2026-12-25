@@ -283,16 +283,26 @@
   - name: restore
     type: function
     desc: Restore previously purchased products. Individual transactions are delivered to the listener
-          registered with `iap.set_listener()`. On Google Play, keep the listener's script instance alive
-          until the restore finishes. With `iap.auto_finish_transactions` enabled, Google Play can consume
-          a purchase even if no live listener receives it.
+          registered with `iap.set_listener()`. Keep the listener's script instance alive until the restore
+          finishes. On iOS, overlapping requests run one at a time in call order, including requests without
+          a callback. After `sys.reboot()`, new iOS restores wait for any previous StoreKit restore to
+          finish or fail. The old Lua callback is discarded.
+          On Google Play, requests can complete in any order and each has its own count.
+          Amazon delivers receipts to the listener only. With `iap.auto_finish_transactions` enabled,
+          Google Play can consume a purchase even if no live listener receives it.
     parameters:
       - name: callback
         type: function
         optional: true
-        desc: Google Play only [icon:googleplay]. Called once after the transaction events for this
-              restore. Call `iap.restore(callback)` from a script instance that stays alive until completion.
+        desc: iOS [icon:ios] and Google Play [icon:googleplay]. Called once as `callback(self, count, err)`
+              after the listener has processed the transactions for this restore. Check
+              `iap.RESTORE_CALLBACK_SUPPORTED` for availability. Call `iap.restore(callback)` from
+              a script instance that stays alive until completion.
               If registration fails, `iap.restore()` raises a Lua error before querying the store.
+              On iOS you can call `iap.process_pending_transactions()` from this callback to process
+              older transactions. During an active restore, scans leave new restored transactions
+              for the StoreKit observer to deliver and count. Scans skip restored transactions
+              awaiting removal from StoreKit, even across `sys.reboot()`.
         parameters:
           - name: self
             type: object
@@ -301,17 +311,21 @@
             type: number
             desc: The number of transactions delivered to the purchase listener for this restore,
                   zero for an empty restore, or `nil` on error.
+                  iOS excludes redeliveries of previously pending restored transactions.
+                  Google Play includes pending and unverified transactions in the count.
           - name: error
             type: table
             desc: A table with an `error` message and an IAP `reason` code, or `nil` on success.
+                  A canceled restore has reason `iap.REASON_USER_CANCELED`.
                   A delivery error occurs if a transaction cannot reach a live listener or the listener
                   raises an error. Some transactions may already have been delivered.
                   Google Play billing errors also include `billing_code` and `billing_message`.
     returns:
       - name: success
         type: boolean
-        desc: value is `true` if current store supports handling
-              restored transactions, otherwise `false`.
+        desc: Returns `true` if the store supports restoring purchases, otherwise `false`.
+              Check `iap.RESTORE_CALLBACK_SUPPORTED` for callback support and use the callback
+              to determine whether the request succeeded.
 
 #*****************************************************************************************************
 
@@ -429,6 +443,11 @@
   - name: PROVIDER_ID_GOOGLE
     type: number
     desc: iap provider id for Google
+
+  - name: RESTORE_CALLBACK_SUPPORTED
+    type: boolean
+    desc: Set to `true` on iOS and Google Play when `iap.restore()` supports a completion callback
+          with arguments `(self, count, err)`. Absent on other providers.
 
   - name: REASON_UNSPECIFIED
     type: number

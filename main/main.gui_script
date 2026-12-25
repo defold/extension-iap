@@ -55,7 +55,7 @@ end
 
 local function restore()
 	log("iap.restore()")
-	if iap.get_provider_id() == iap.PROVIDER_ID_GOOGLE then
+	if iap.RESTORE_CALLBACK_SUPPORTED then
 		iap.restore(function(self, count, err)
 			if err then
 				log("Restore failed: %s", err.error)
